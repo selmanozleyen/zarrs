@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A read of a key concurrent with a write of that key is now undefined, which is aligned with the `zarrs` store expectations
 - `SyncFilesystemStore` implements `get_partial` directly, rather than through `get_partial_many`
 - Bump `itertools` to 0.15.0 and `lru` to 0.19.0
+- Direct I/O reads go through the file handle cache, whose handles are opened with `O_DIRECT` when `direct_io` is set, instead of opening the file on every read
 
 ### Removed
 - **Breaking**: Remove the `AtomicRenameStorageTraits` implementation on `SyncFilesystemStore` (superseded by built-in atomic writes)
