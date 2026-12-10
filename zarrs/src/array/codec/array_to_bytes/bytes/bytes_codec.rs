@@ -415,6 +415,26 @@ unsafe impl zarrs_codec::ArrayToBytesCodecDirectDecodeTraits for BytesCodecBound
                 return Ok(());
             }
 
+            // A strided target needs the whole decoded value: decode into the thread's buffer, not a new allocation.
+            let input = match input {
+                BytesDecodeInput::Deferred(source)
+                    if self.mode != DecodeMode::Decode
+                        && source.decoded_representation()
+                            == &BytesRepresentation::FixedSize(expected_len as u64) =>
+                {
+                    return source.decode_with_scratch(
+                        |decoded| {
+                            if self.mode == DecodeMode::InPlace {
+                                self.decode_in_place(decoded)?;
+                            }
+                            Ok(output.copy_from_slice(decoded)?)
+                        },
+                        options,
+                        resources,
+                    );
+                }
+                input => input,
+            };
             let bytes = input.into_bytes(options, resources)?;
             if bytes.len() != expected_len {
                 return Err(InvalidBytesLengthError::new(bytes.len(), expected_len).into());
