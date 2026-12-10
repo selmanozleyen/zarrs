@@ -198,6 +198,24 @@ pub unsafe trait BytesToBytesCodecDirectDecodeTraits: BytesToBytesCodecTraits {
         options: &CodecOptions,
         resources: &ComputeResources,
     ) -> Result<(), CodecError>;
+
+    /// Decode chunk bytes in pieces, passing each to `sink` in order, without holding the whole decoded value.
+    ///
+    /// Returns [`None`] without calling `sink` if the codec does not decode in pieces (the default).
+    /// A target that is not one contiguous slice can then be written as the value is decoded, rather than from a whole decoded copy.
+    ///
+    /// # Errors
+    /// Returns [`CodecError`] if the codec fails, or the first error of `sink`.
+    fn decode_streaming(
+        &self,
+        _encoded_value: &[u8],
+        _decoded_representation: &BytesRepresentation,
+        _sink: &mut dyn FnMut(&[u8]) -> Result<(), CodecError>,
+        _options: &CodecOptions,
+        _resources: &ComputeResources,
+    ) -> Option<Result<(), CodecError>> {
+        None
+    }
 }
 
 /// Copy `decoded_value` into `output`, which must be the same length.

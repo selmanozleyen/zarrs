@@ -415,6 +415,23 @@ unsafe impl zarrs_codec::ArrayToBytesCodecDirectDecodeTraits for BytesCodecBound
                 return Ok(());
             }
 
+            // A strided target is written as the value is decoded, if the producer decodes in pieces.
+            if self.mode == DecodeMode::Passthrough
+                && let BytesDecodeInput::Deferred(source) = &input
+                && source.decoded_representation()
+                    == &BytesRepresentation::FixedSize(expected_len as u64)
+            {
+                // SAFETY: `finish` checks that every byte of the view is written before returning `Ok`.
+                let mut writer = unsafe { output.region_writer() };
+                if let Some(result) = source.decode_streaming(
+                    &mut |piece| Ok(writer.write(piece)?),
+                    options,
+                    resources,
+                ) {
+                    result?;
+                    return Ok(writer.finish()?);
+                }
+            }
             let bytes = input.into_bytes(options, resources)?;
             if bytes.len() != expected_len {
                 return Err(InvalidBytesLengthError::new(bytes.len(), expected_len).into());

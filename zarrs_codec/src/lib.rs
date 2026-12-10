@@ -23,7 +23,7 @@ pub use codec_partial_default::CodecPartialDefault;
 
 mod array_bytes_fixed_disjoint_view;
 pub use array_bytes_fixed_disjoint_view::{
-    ArrayBytesFixedDisjointView, ArrayBytesFixedDisjointViewCreateError,
+    ArrayBytesFixedDisjointView, ArrayBytesFixedDisjointViewCreateError, RegionWriter,
 };
 
 mod codec_traits;
