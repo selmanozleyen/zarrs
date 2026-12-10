@@ -118,6 +118,27 @@ impl<'a> BytesDecodeSource<'a> {
         }
     }
 
+    /// Decode this source in pieces, passing each to `sink` in order, if its producer decodes in pieces.
+    ///
+    /// Returns [`None`] without calling `sink` otherwise, leaving the source to decode another way.
+    ///
+    /// # Errors
+    /// Returns the producer's decoding error, or the first error of `sink`.
+    pub fn decode_streaming(
+        &self,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), CodecError>,
+        options: &CodecOptions,
+        resources: &ComputeResources,
+    ) -> Option<Result<(), CodecError>> {
+        self.codec.as_direct_decoder()?.decode_streaming(
+            &self.bytes,
+            &self.decoded_representation,
+            sink,
+            options,
+            resources,
+        )
+    }
+
     /// Consume this source and decode normally.
     ///
     /// # Errors

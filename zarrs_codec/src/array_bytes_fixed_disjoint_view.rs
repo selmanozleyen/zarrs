@@ -824,6 +824,21 @@ impl<'a> ArrayBytesFixedDisjointView<'a> {
         Ok(())
     }
 
+    /// Return a writer that fills the view in C order from bytes given in pieces of any length.
+    ///
+    /// # Safety
+    /// The view must be fully written, and [`RegionWriter::finish`] must return `Ok`, before reporting success to the owner of the view's bytes, as for [`as_mut_slice`](Self::as_mut_slice).
+    #[must_use]
+    pub unsafe fn region_writer(&mut self) -> RegionWriter<'_> {
+        RegionWriter {
+            view: self,
+            regions: self.runs.iter(),
+            region: &mut [],
+            length: self.runs.contiguous_elements_usize() * self.data_type_size,
+            written: 0,
+        }
+    }
+
     /// Map the positions of elements in the view (in C order) to their element indices in the underlying bytes.
     fn element_indices(&self) -> ElementIndices<'_> {
         let indices = &self.runs;
@@ -836,6 +851,62 @@ impl<'a> ArrayBytesFixedDisjointView<'a> {
             contiguous_elements: indices.contiguous_elements(),
             region: 0,
             region_index,
+        }
+    }
+}
+
+/// Fills an [`ArrayBytesFixedDisjointView`] in C order from bytes given in pieces of any length.
+///
+/// See [`ArrayBytesFixedDisjointView::region_writer`].
+pub struct RegionWriter<'a> {
+    view: &'a ArrayBytesFixedDisjointView<'a>,
+    /// The regions after the current region.
+    regions: ContiguousLinearisedIndicesIterator<'a>,
+    /// The unwritten rest of the current region.
+    region: &'a mut [MaybeUninit<u8>],
+    length: usize,
+    written: usize,
+}
+
+impl RegionWriter<'_> {
+    /// Write `bytes` after the bytes already written.
+    ///
+    /// # Errors
+    /// Returns [`InvalidBytesLengthError`] if the bytes written would exceed the view.
+    pub fn write(&mut self, mut bytes: &[u8]) -> Result<(), InvalidBytesLengthError> {
+        while !bytes.is_empty() {
+            if self.region.is_empty() {
+                let Some((index, _)) = self.regions.next() else {
+                    return Err(InvalidBytesLengthError::new(
+                        self.written + bytes.len(),
+                        self.view.bytes_in_subset_len,
+                    ));
+                };
+                // SAFETY: each region of the disjoint view is borrowed once, by this writer.
+                self.region = unsafe { self.view.region_mut(index, self.length) };
+            }
+            let n = self.region.len().min(bytes.len());
+            let (head, rest) = std::mem::take(&mut self.region).split_at_mut(n);
+            write_copy_of_slice(head, &bytes[..n]);
+            self.region = rest;
+            bytes = &bytes[n..];
+            self.written += n;
+        }
+        Ok(())
+    }
+
+    /// Check that the whole view was written.
+    ///
+    /// # Errors
+    /// Returns [`InvalidBytesLengthError`] if fewer bytes were written than the view holds.
+    pub fn finish(self) -> Result<(), InvalidBytesLengthError> {
+        if self.written == self.view.bytes_in_subset_len {
+            Ok(())
+        } else {
+            Err(InvalidBytesLengthError::new(
+                self.written,
+                self.view.bytes_in_subset_len,
+            ))
         }
     }
 }
