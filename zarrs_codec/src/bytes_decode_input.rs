@@ -143,7 +143,9 @@ impl<'a> BytesDecodeSource<'a> {
             .decoded_representation
             .size()
             .and_then(|size| usize::try_from(size).ok())
-            .ok_or_else(|| CodecError::from("a scratch decode needs a decoded value of fixed size"))?;
+            .ok_or_else(|| {
+                CodecError::from("a scratch decode needs a decoded value of fixed size")
+            })?;
         let decode = |scratch: &mut Vec<u8>| {
             if scratch.len() < len {
                 scratch.resize(len, 0);

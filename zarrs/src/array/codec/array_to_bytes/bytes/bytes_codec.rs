@@ -433,7 +433,7 @@ unsafe impl zarrs_codec::ArrayToBytesCodecDirectDecodeTraits for BytesCodecBound
                         resources,
                     );
                 }
-                input => input,
+                input @ (BytesDecodeInput::Bytes(_) | BytesDecodeInput::Deferred(_)) => input,
             };
             let bytes = input.into_bytes(options, resources)?;
             if bytes.len() != expected_len {
@@ -747,6 +747,80 @@ mod tests {
                 let (output, result) = decode_into_view(&codec, input, &shape, &[2, 2]);
                 result.unwrap();
                 assert_eq!(output, values);
+            }
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn decode_deferred_zstd_input_into_strided_views() {
+        use zarrs_codec::{BytesDecodeSource, BytesToBytesCodecTraits};
+
+        let producer = crate::array::codec::ZstdCodec::new(1, false);
+        let options = CodecOptions::default();
+        let resources = ComputeResources::default();
+        let compress = |bytes: Vec<u8>| {
+            producer
+                .encode(bytes.into(), &options, &resources)
+                .unwrap()
+                .into_vec()
+        };
+        for endian in [Endianness::Little, Endianness::Big] {
+            let codec = BytesCodec::new(Some(endian))
+                .with_context(
+                    data_type::uint16(),
+                    Some(FillValue::from(0u16)),
+                    &CodecSpecificOptions::default(),
+                )
+                .unwrap();
+            let to_bytes = |values: &[u16]| -> Vec<u8> {
+                values
+                    .iter()
+                    .flat_map(|value| match endian {
+                        Endianness::Little => value.to_le_bytes(),
+                        Endianness::Big => value.to_be_bytes(),
+                    })
+                    .collect()
+            };
+            // Rows of the chunk are every other row of the output; the largest spans many decode pieces.
+            for (rows, width) in [(3usize, 5usize), (64, 256), (40, 20_000)] {
+                let values: Vec<u16> = (0..rows * width)
+                    .map(|i| u16::try_from(i * 257 % 65_521).unwrap())
+                    .collect();
+                let compressed = compress(to_bytes(&values));
+                let shape = [
+                    NonZeroU64::new(rows as u64).unwrap(),
+                    NonZeroU64::new(width as u64).unwrap(),
+                ];
+                let array_shape = [rows as u64, 2 * width as u64];
+                let mut expected = vec![0u16; rows * 2 * width];
+                for (row, values) in values.chunks_exact(width).enumerate() {
+                    expected[row * 2 * width..][..width].copy_from_slice(values);
+                }
+                let deferred = |compressed: &[u8]| {
+                    BytesDecodeInput::Deferred(BytesDecodeSource::new(
+                        &producer,
+                        CowBytes::from(compressed.to_vec()),
+                        BytesRepresentation::FixedSize((rows * width * 2) as u64),
+                    ))
+                };
+                let (output, result) =
+                    decode_into_view(&codec, deferred(&compressed), &shape, &array_shape);
+                result.unwrap();
+                assert_eq!(output, expected, "{endian:?} {rows}x{width}");
+
+                // A truncated stream, and streams of too few and too many bytes, are errors
+                let truncated = &compressed[..compressed.len() / 2];
+                let short = compress(to_bytes(&values[..values.len() - 1]));
+                let long = compress(to_bytes(&[values.as_slice(), &[7]].concat()));
+                for (name, bad) in [
+                    ("truncated", truncated),
+                    ("short", &short[..]),
+                    ("long", &long[..]),
+                ] {
+                    let (_, result) = decode_into_view(&codec, deferred(bad), &shape, &array_shape);
+                    assert!(result.is_err(), "{endian:?} {rows}x{width} {name}");
+                }
             }
         }
     }
