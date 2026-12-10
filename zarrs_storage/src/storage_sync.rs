@@ -9,6 +9,25 @@ use super::{
 };
 use crate::CowBytes;
 
+/// Check that a buffer for [`SyncReadableStorageTraits::get_partial_into`] is the length of
+/// the byte range it receives.
+///
+/// # Errors
+/// Returns [`StorageError::Other`] if the lengths differ.
+pub fn check_into_len(
+    byte_range: ByteRange,
+    range_len: usize,
+    buf_len: usize,
+) -> Result<(), StorageError> {
+    if range_len == buf_len {
+        Ok(())
+    } else {
+        Err(StorageError::Other(format!(
+            "byte range {byte_range} is {range_len} bytes, but the buffer is {buf_len} bytes"
+        )))
+    }
+}
+
 /// Readable storage traits.
 #[auto_impl(Arc)]
 pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
@@ -53,6 +72,34 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         } else {
             Ok(None)
         }
+    }
+
+    /// Retrieve partial bytes from a single byte range for a store key into `buf`.
+    ///
+    /// `buf` must be exactly as long as the byte range is for the value at `key`.
+    /// This lets the caller decide where the bytes go: a buffer it keeps and reuses across reads,
+    /// rather than one the store allocates for every read and the caller frees.
+    ///
+    /// Returns `false` if the key is not found, in which case `buf` is unchanged.
+    ///
+    /// The default implementation calls [`get_partial`](Self::get_partial) and copies the bytes
+    /// into `buf`. Stores that can read into caller memory directly should override it.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] if the byte range is invalid for the value, if `buf` is not
+    /// the length of the byte range, or if there is an underlying storage error.
+    fn get_partial_into(
+        &self,
+        key: &StoreKey,
+        byte_range: ByteRange,
+        buf: &mut [u8],
+    ) -> Result<bool, StorageError> {
+        let Some(bytes) = self.get_partial(key, byte_range)? else {
+            return Ok(false);
+        };
+        check_into_len(byte_range, bytes.len(), buf.len())?;
+        buf.copy_from_slice(&bytes);
+        Ok(true)
     }
 
     /// Return the size in bytes of the value at `key`.
