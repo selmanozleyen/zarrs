@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use zarrs_codec::{
-    ArrayBytesTarget, ArrayCodecTraits, ArrayToBytesCodecTraits, BytesDecodeInput,
-    CodecCreateError, CodecError, CodecMetadataOptions, CodecOptions, CodecSpecificOptions,
-    CodecTraits, ComputeResources, InvalidBytesLengthError, PartialDecoderCapability,
-    PartialEncoderCapability, RecommendedConcurrency, Resources, SyncArrayPartialDecoderTraits,
-    SyncArrayPartialEncoderTraits, SyncBytesPartialDecoderTraits, SyncBytesPartialEncoderTraits,
-    UnboundArrayToBytesCodecTraits, decode_into_array_bytes_target,
+    ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayCodecTraits, ArrayToBytesCodecTraits,
+    BytesDecodeInput, CodecCreateError, CodecError, CodecMetadataOptions, CodecOptions,
+    CodecSpecificOptions, CodecTraits, ComputeResources, InvalidBytesLengthError,
+    PartialDecoderCapability, PartialEncoderCapability, RecommendedConcurrency, Resources,
+    SyncArrayPartialDecoderTraits, SyncArrayPartialEncoderTraits, SyncBytesPartialDecoderTraits,
+    SyncBytesPartialEncoderTraits, UnboundArrayToBytesCodecTraits, decode_into_array_bytes_target,
 };
 use zarrs_plugin::{ExtensionAliasesV3, ZarrVersion};
 
@@ -369,6 +369,55 @@ impl ArrayToBytesCodecTraits for BytesCodecBound {
     }
 }
 
+impl BytesCodecBound {
+    /// Decode a deferred `input` of `expected_len` bytes into a strided `output` without allocating the decoded value.
+    ///
+    /// The value is written as it is decoded if its producer decodes in pieces, and otherwise decoded into a buffer that the thread reuses, then copied.
+    /// A fresh allocation of the decoded size would be faulted in and zeroed on every decode, which costs as much as decompressing a large chunk.
+    ///
+    /// Gives `input` back if it is not deferred, not of `expected_len`, or needs a decode that is not in place.
+    fn decode_deferred_into_strided<'a>(
+        &self,
+        input: BytesDecodeInput<'a>,
+        expected_len: usize,
+        output: &mut ArrayBytesFixedDisjointView<'_>,
+        options: &CodecOptions,
+        resources: &ComputeResources,
+    ) -> Result<Result<(), CodecError>, BytesDecodeInput<'a>> {
+        let source = match input {
+            BytesDecodeInput::Deferred(source)
+                if self.mode != DecodeMode::Decode
+                    && source.decoded_representation()
+                        == &BytesRepresentation::FixedSize(expected_len as u64) =>
+            {
+                source
+            }
+            input @ (BytesDecodeInput::Bytes(_) | BytesDecodeInput::Deferred(_)) => {
+                return Err(input);
+            }
+        };
+        if self.mode == DecodeMode::Passthrough {
+            // SAFETY: `finish` checks that every byte of the view is written before returning `Ok`.
+            let mut writer = unsafe { output.region_writer() };
+            if let Some(result) =
+                source.decode_streaming(&mut |piece| Ok(writer.write(piece)?), options, resources)
+            {
+                return Ok(result.and_then(|()| Ok(writer.finish()?)));
+            }
+        }
+        Ok(source.decode_with_scratch(
+            |decoded| {
+                if self.mode == DecodeMode::InPlace {
+                    self.decode_in_place(decoded)?;
+                }
+                Ok(output.copy_from_slice(decoded)?)
+            },
+            options,
+            resources,
+        ))
+    }
+}
+
 // SAFETY: `decode_into_direct` writes every byte of a fixed target from decoded bytes of its length, which it checks, or copies decoded elements with `decode_into_array_bytes_target`.
 unsafe impl zarrs_codec::ArrayToBytesCodecDirectDecodeTraits for BytesCodecBound {
     fn decode_into_direct(
@@ -415,23 +464,17 @@ unsafe impl zarrs_codec::ArrayToBytesCodecDirectDecodeTraits for BytesCodecBound
                 return Ok(());
             }
 
-            // A strided target is written as the value is decoded, if the producer decodes in pieces.
-            if self.mode == DecodeMode::Passthrough
-                && let BytesDecodeInput::Deferred(source) = &input
-                && source.decoded_representation()
-                    == &BytesRepresentation::FixedSize(expected_len as u64)
-            {
-                // SAFETY: `finish` checks that every byte of the view is written before returning `Ok`.
-                let mut writer = unsafe { output.region_writer() };
-                if let Some(result) = source.decode_streaming(
-                    &mut |piece| Ok(writer.write(piece)?),
-                    options,
-                    resources,
-                ) {
-                    result?;
-                    return Ok(writer.finish()?);
-                }
-            }
+            // A strided target needs the whole decoded value before it is placed: never allocate it.
+            let input = match self.decode_deferred_into_strided(
+                input,
+                expected_len,
+                output,
+                options,
+                resources,
+            ) {
+                Ok(result) => return result,
+                Err(input) => input,
+            };
             let bytes = input.into_bytes(options, resources)?;
             if bytes.len() != expected_len {
                 return Err(InvalidBytesLengthError::new(bytes.len(), expected_len).into());
