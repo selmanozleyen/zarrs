@@ -185,6 +185,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking**: `ArrayToBytesCodecTraits::decode_into` and `{Sync,Async}ArrayPartialDecoderTraits::partial_decode_into` move to the blanket-implemented `ArrayToBytesCodecDecodeIntoExt` and `{Sync,Async}ArrayPartialDecoderDecodeIntoExt` traits, which cannot be overridden and must be in scope to call them; `zarrs::array` re-exports them and `ArrayToArrayCodecDecodeIntoExt`
   - To decode directly into (possibly uninitialised) targets, implement the `unsafe` `ArrayToBytesCodecDirectDecodeTraits::decode_into_direct` or `{Sync,Async}ArrayPartialDecoderDirectDecodeTraits::partial_decode_into_direct` and return `Some(self)` from the new `as_direct_decoder`; otherwise `decode_into` and `partial_decode_into` decode and copy
 - Expose `CodecChain` and `CodecChainBound` from `zarrs_codec`, retaining the existing `zarrs` re-exports
+- Decode a compressed chunk into a strided target (e.g. a chunk inside a larger output) without allocating its decoded size: write it as it is decoded if the bytes-to-bytes codec decodes in pieces (`zstd`), else decode it into a buffer the thread reuses
+  - A fresh allocation per chunk was faulted in and zeroed on every decode: reading a 1024³ `uint16` array of 256³ `zstd` chunks whole is 1.6× faster
 
 `zarrs_codec` 0.2.1 → 0.3.0 (**Breaking**): `Sync`-prefixed sync partial codec traits and dual `ByteIntervalPartialDecoder<T>`; per-operation resources and deferred decoding; codecs bind to a data type and fill value at array creation; owned, subdividable, strided decode targets; `CowBytes` bytes; subchunk-grid traits replace partial decode granularity; `u32`/`u64` `ArrayBytesOffsets`; `ArrayBytesMask` guarantees optional masks are 0 or 1
 
@@ -294,6 +296,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use bulk decompression bounds on WebAssembly when available
 - Cap the decompression buffer by the decoded size rather than the content size claimed by a frame header
 - Decode directly into preallocated output, validating frame lengths against the decoded size
+- Decode into strided targets in pieces (`decode_streaming`) instead of into an allocation of the decoded size
 
 #### `zarrs.gdeflate`
 - Decode directly into preallocated output (requires `gdeflate`)
