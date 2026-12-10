@@ -315,6 +315,91 @@ unsafe impl BytesToBytesCodecDirectDecodeTraits for ZstdCodec {
         }
         Ok(())
     }
+
+    fn decode_streaming(
+        &self,
+        encoded_value: &[u8],
+        _decoded_representation: &BytesRepresentation,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), CodecError>,
+        _options: &CodecOptions,
+        _resources: &ComputeResources,
+    ) -> Option<Result<(), CodecError>> {
+        Some(STREAM.with(|stream| {
+            let Ok(mut stream) = stream.try_borrow_mut() else {
+                // The context is in use (e.g. by a decode reentered from `sink`), so use a new one
+                return decode_stream(&mut ZstdStream::new()?, encoded_value, sink);
+            };
+            let stream = match &mut *stream {
+                Some(stream) => stream,
+                none => none.insert(ZstdStream::new()?),
+            };
+            decode_stream(stream, encoded_value, sink)
+        }))
+    }
+}
+
+/// A zstd streaming decompression context and the buffer its pieces are decoded into.
+struct ZstdStream {
+    dctx: zstd_safe::DCtx<'static>,
+    piece: Vec<u8>,
+}
+
+impl ZstdStream {
+    fn new() -> Result<Self, CodecError> {
+        let dctx = zstd_safe::DCtx::try_create()
+            .ok_or_else(|| CodecError::from("failed to create a zstd decompression context"))?;
+        Ok(Self {
+            dctx,
+            // Small enough to stay in cache between decoding a piece and writing it out.
+            piece: vec![0; zstd_safe::DCtx::out_size()],
+        })
+    }
+}
+
+thread_local! {
+    /// The streaming decompression context of the thread, reused by streaming decodes.
+    static STREAM: RefCell<Option<ZstdStream>> = const { RefCell::new(None) };
+}
+
+fn zstd_error(code: zstd_safe::ErrorCode) -> CodecError {
+    CodecError::from(format!("zstd: {}", zstd_safe::get_error_name(code)))
+}
+
+/// Decompress every frame of `encoded_value`, passing the decoded bytes to `sink` in pieces.
+fn decode_stream(
+    stream: &mut ZstdStream,
+    encoded_value: &[u8],
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), CodecError>,
+) -> Result<(), CodecError> {
+    stream
+        .dctx
+        .reset(zstd_safe::ResetDirective::SessionOnly)
+        .map_err(zstd_error)?;
+    let mut input = zstd_safe::InBuffer::around(encoded_value);
+    loop {
+        let (produced, hint) = {
+            let mut output = zstd_safe::OutBuffer::around(stream.piece.as_mut_slice());
+            let hint = stream
+                .dctx
+                .decompress_stream(&mut output, &mut input)
+                .map_err(zstd_error)?;
+            (output.pos(), hint)
+        };
+        if produced > 0 {
+            sink(&stream.piece[..produced])?;
+        }
+        let consumed_all = input.pos() == encoded_value.len();
+        if hint == 0 && consumed_all {
+            return Ok(());
+        }
+        if consumed_all && produced < stream.piece.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the compressed stream is incomplete",
+            )
+            .into());
+        }
+    }
 }
 
 #[cfg(test)]
