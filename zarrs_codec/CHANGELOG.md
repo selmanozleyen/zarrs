@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add `BytesToBytesCodecDirectDecodeTraits::decode_streaming` (default: unsupported) and `BytesDecodeSource::decode_streaming` to decode in pieces, and `ArrayBytesFixedDisjointView::region_writer` (`RegionWriter`) to write pieces of any length into a view in C order
+- Add `BytesDecodeSource::decode_with_scratch` to decode into a buffer kept by the thread for later decodes
 - Name shared `Arc<dyn ...Traits>` codec and partial codec handles with type aliases such as `BytesToBytesCodec` and `SyncArrayPartialDecoder`
 - Expose `CodecChain` and `CodecChainBound` from `zarrs_codec`, retaining the existing `zarrs` re-exports
 - Add `read_decoded_bytes_into` for exact-length streaming decoding, stopping after the first extra decoded byte

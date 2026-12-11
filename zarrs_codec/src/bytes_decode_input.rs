@@ -1,9 +1,15 @@
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
 
 use crate::{
     BytesRepresentation, BytesToBytesCodecTraits, CodecError, CodecOptions, ComputeResources,
     CowBytes, copy_decoded_bytes_into,
 };
+
+thread_local! {
+    /// The decoded bytes of [`BytesDecodeSource::decode_with_scratch`], kept for the next decode of the thread.
+    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Immediate or deferred encoded input for an array-to-bytes decoder.
 #[derive(Debug)]
@@ -116,6 +122,67 @@ impl<'a> BytesDecodeSource<'a> {
                     .decode(self.bytes, &self.decoded_representation, options, resources)?;
             Ok(copy_decoded_bytes_into(&decoded_value, output)?)
         }
+    }
+
+    /// Decode this source in pieces, passing each to `sink` in order, if its producer decodes in pieces.
+    ///
+    /// Returns [`None`] without calling `sink` otherwise, leaving the source to decode another way.
+    ///
+    /// # Errors
+    /// Returns the producer's decoding error, or the first error of `sink`.
+    pub fn decode_streaming(
+        &self,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), CodecError>,
+        options: &CodecOptions,
+        resources: &ComputeResources,
+    ) -> Option<Result<(), CodecError>> {
+        self.codec.as_direct_decoder()?.decode_streaming(
+            &self.bytes,
+            &self.decoded_representation,
+            sink,
+            options,
+            resources,
+        )
+    }
+
+    /// Consume this source, decode it into a buffer that the thread keeps for later decodes, and call `f` with the decoded bytes.
+    ///
+    /// This is for a decode whose target is not one contiguous slice, which needs the whole decoded value before placing it.
+    /// Decoding into a new allocation each time faults in every page of it, which costs as much as decompressing a large chunk.
+    /// The buffer grows to the largest value the thread has decoded.
+    /// A decode reentered from `f` uses a new buffer.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::UnexpectedChunkDecodedSize`] if the decoded representation is not of fixed size, a decoding error, or the error of `f`.
+    pub fn decode_with_scratch<R>(
+        self,
+        f: impl FnOnce(&mut [u8]) -> Result<R, CodecError>,
+        options: &CodecOptions,
+        resources: &ComputeResources,
+    ) -> Result<R, CodecError> {
+        let len = self
+            .decoded_representation
+            .size()
+            .and_then(|size| usize::try_from(size).ok())
+            .ok_or_else(|| {
+                CodecError::from("a scratch decode needs a decoded value of fixed size")
+            })?;
+        let decode = |scratch: &mut Vec<u8>| {
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            let scratch = &mut scratch[..len];
+            // SAFETY: `MaybeUninit<u8>` has the layout of `u8`, and a decode only writes initialised bytes.
+            let output = unsafe {
+                std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<MaybeUninit<u8>>(), len)
+            };
+            self.decode_into(output, options, resources)?;
+            f(scratch)
+        };
+        SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
+            Ok(mut scratch) => decode(&mut scratch),
+            Err(_) => decode(&mut Vec::new()),
+        })
     }
 
     /// Consume this source and decode normally.
