@@ -143,6 +143,15 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         }
     }
 
+    fn get_into(&self, key: &StoreKey, buf: &mut Vec<u8>) -> Result<bool, StorageError> {
+        let found = self.storage.get_into(key, buf)?;
+        if found {
+            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+        }
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(found)
+    }
+
     fn get_partial_into(
         &self,
         key: &StoreKey,

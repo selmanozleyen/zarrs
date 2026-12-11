@@ -102,6 +102,27 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         Ok(true)
     }
 
+    /// Retrieve the whole value at `key` into `buf`, which is cleared and filled with it.
+    ///
+    /// `buf` keeps its capacity, so a caller that passes back the same buffers reads without
+    /// allocating once they are large enough, and with no separate request for the value's size.
+    ///
+    /// Returns `false` if the key is not found, in which case `buf` is unchanged.
+    ///
+    /// The default implementation calls [`get`](Self::get) and copies the bytes into `buf`.
+    /// Stores that can read into caller memory directly should override it.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] if there is an underlying storage error.
+    fn get_into(&self, key: &StoreKey, buf: &mut Vec<u8>) -> Result<bool, StorageError> {
+        let Some(bytes) = self.get(key)? else {
+            return Ok(false);
+        };
+        buf.clear();
+        buf.extend_from_slice(&bytes);
+        Ok(true)
+    }
+
     /// Return the size in bytes of the value at `key`.
     ///
     /// Returns [`None`] if the key is not found.

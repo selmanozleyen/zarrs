@@ -716,6 +716,36 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         Ok(true)
     }
 
+    fn get_into(&self, key: &StoreKey, buf: &mut Vec<u8>) -> Result<bool, StorageError> {
+        #[cfg(target_os = "linux")]
+        if self.inner.options.direct_io {
+            // Direct I/O reads whole aligned pages, so it reads into its own buffer and copies.
+            let Some(bytes) = self.get(key)? else {
+                return Ok(false);
+            };
+            buf.clear();
+            buf.extend_from_slice(&bytes);
+            return Ok(true);
+        }
+        let Some(handle) = self.open_or_cached(key)? else {
+            return Ok(false);
+        };
+        let length = usize::try_from(handle.size).unwrap();
+        buf.clear();
+        buf.reserve(length);
+        let spare = buf.spare_capacity_mut();
+        // SAFETY: read_exact_at fills all `length` bytes or returns an error, and the length is
+        // set only after it succeeds, so no uninitialised byte is ever exposed.
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), length) };
+        handle.file.read_exact_at(0, slice)?;
+        // SAFETY: read_exact_at succeeded, so the first `length` bytes are initialised.
+        unsafe {
+            buf.set_len(length);
+        }
+        Ok(true)
+    }
+
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
         let key_path = self.key_to_fspath(key);
         Ok(std::fs::metadata(key_path)

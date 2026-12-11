@@ -131,6 +131,19 @@ pub fn store_read<T: SyncReadableStorageTraits>(store: &T) -> Result<(), Box<dyn
     )?);
     assert_eq!(buf, [9, 9]);
 
+    // A whole value into a caller's buffer, which keeps its capacity across reads.
+    let mut buf = vec![7u8; 16];
+    assert!(store.get_into(&"a/b".try_into()?, &mut buf)?);
+    assert_eq!(buf, [0, 1, 2, 3]);
+    assert!(buf.capacity() >= 16);
+    assert!(store.get_into(&"i/j/k".try_into()?, &mut buf)?);
+    assert_eq!(buf, [0, 1]);
+    assert!(store.get_into(&"a/d/e".try_into()?, &mut buf)?);
+    assert!(buf.is_empty());
+    let mut buf = vec![7u8; 2];
+    assert!(!store.get_into(&"notfound".try_into()?, &mut buf)?);
+    assert_eq!(buf, [7, 7]);
+
     Ok(())
 }
 
