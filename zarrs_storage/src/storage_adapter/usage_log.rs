@@ -150,6 +150,37 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         }
     }
 
+    fn get_into(&self, key: &StoreKey, buf: &mut Vec<u8>) -> Result<bool, StorageError> {
+        let result = self.storage.get_into(key, buf);
+        writeln!(
+            self.handle.lock().unwrap(),
+            "{}get_into({key}) -> len={:?}",
+            (self.prefix_func)(),
+            result
+                .as_ref()
+                .map(|found| if *found { buf.len() } else { 0 })
+        )?;
+        result
+    }
+
+    fn get_partial_into(
+        &self,
+        key: &StoreKey,
+        byte_range: ByteRange,
+        buf: &mut [u8],
+    ) -> Result<bool, StorageError> {
+        let result = self.storage.get_partial_into(key, byte_range, buf);
+        writeln!(
+            self.handle.lock().unwrap(),
+            "{}get_partial_into({key}, {byte_range}) -> len={:?}",
+            (self.prefix_func)(),
+            result
+                .as_ref()
+                .map(|found| if *found { buf.len() } else { 0 })
+        )?;
+        result
+    }
+
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
         let result = self.storage.size_key(key);
         writeln!(

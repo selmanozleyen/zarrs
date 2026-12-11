@@ -12,9 +12,10 @@ use thiserror::Error;
 use walkdir::WalkDir;
 use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError};
 use zarrs_storage::{
-    Bytes, CowBytes, MaybeBytes, OffsetBytesIterator, StorageError, StoreKey, StoreKeyError,
-    StoreKeys, StoreKeysPrefixes, StorePrefix, StorePrefixes, SyncListableStorageTraits,
-    SyncMaybeBytesIterator, SyncReadableStorageTraits, SyncWritableStorageTraits,
+    check_into_len, Bytes, CowBytes, MaybeBytes, OffsetBytesIterator, StorageError, StoreKey,
+    StoreKeyError, StoreKeys, StoreKeysPrefixes, StorePrefix, StorePrefixes,
+    SyncListableStorageTraits, SyncMaybeBytesIterator, SyncReadableStorageTraits,
+    SyncWritableStorageTraits,
 };
 
 #[cfg(target_os = "linux")]
@@ -685,6 +686,64 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
             return Ok(None);
         };
         read_range(&handle.file, handle.size, byte_range).map(Some)
+    }
+
+    fn get_partial_into(
+        &self,
+        key: &StoreKey,
+        byte_range: ByteRange,
+        buf: &mut [u8],
+    ) -> Result<bool, StorageError> {
+        #[cfg(target_os = "linux")]
+        if self.inner.options.direct_io {
+            // Direct I/O reads whole aligned pages, so it reads into its own buffer and copies.
+            let Some(bytes) = self.get_partial(key, byte_range)? else {
+                return Ok(false);
+            };
+            check_into_len(byte_range, bytes.len(), buf.len())?;
+            buf.copy_from_slice(&bytes);
+            return Ok(true);
+        }
+        let Some(handle) = self.open_or_cached(key)? else {
+            return Ok(false);
+        };
+        let range = byte_range.checked_range(handle.size).ok_or_else(|| {
+            StorageError::from(InvalidByteRangeError::new(byte_range, handle.size))
+        })?;
+        let length = usize::try_from(range.end - range.start).unwrap();
+        check_into_len(byte_range, length, buf.len())?;
+        handle.file.read_exact_at(range.start, buf)?;
+        Ok(true)
+    }
+
+    fn get_into(&self, key: &StoreKey, buf: &mut Vec<u8>) -> Result<bool, StorageError> {
+        #[cfg(target_os = "linux")]
+        if self.inner.options.direct_io {
+            // Direct I/O reads whole aligned pages, so it reads into its own buffer and copies.
+            let Some(bytes) = self.get(key)? else {
+                return Ok(false);
+            };
+            buf.clear();
+            buf.extend_from_slice(&bytes);
+            return Ok(true);
+        }
+        let Some(handle) = self.open_or_cached(key)? else {
+            return Ok(false);
+        };
+        let length = usize::try_from(handle.size).unwrap();
+        buf.clear();
+        buf.reserve(length);
+        let spare = buf.spare_capacity_mut();
+        // SAFETY: read_exact_at fills all `length` bytes or returns an error, and the length is
+        // set only after it succeeds, so no uninitialised byte is ever exposed.
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), length) };
+        handle.file.read_exact_at(0, slice)?;
+        // SAFETY: read_exact_at succeeded, so the first `length` bytes are initialised.
+        unsafe {
+            buf.set_len(length);
+        }
+        Ok(true)
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {

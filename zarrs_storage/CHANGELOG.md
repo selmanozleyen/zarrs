@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased](https://github.com/zarrs/zarrs/compare/zarrs_storage-v0.4.5...HEAD)
 
 ### Added
+- Add `SyncReadableStorageTraits::get_into`, which reads a whole value into a buffer the caller provides, keeping its capacity, with no separate size request. The default reads with `get` and copies; the storage handle and adapters forward it
+- Add `SyncReadableStorageTraits::get_partial_into`, which reads a byte range into a buffer the caller provides, so a caller can reuse its buffers across reads. The default reads with `get_partial` and copies; `StorageHandle`, `UsageLogStorageAdapter` and `PerformanceMetricsStorageAdapter` forward it
+- Add `check_into_len`, which checks that a `get_partial_into` buffer is the length of its byte range
 - Add `ByteRange::{checked_range,checked_range_usize}`, the range of a byte range within bytes of a given length, or `None` if it is out of bounds or overflows
 - Implement `FromStr` for `StoreKey` and `StorePrefix`, preserving `TryFrom<&str>` support
 - Add `PerformanceMetricsStorageAdapter::size_queries`, the number of key size requests

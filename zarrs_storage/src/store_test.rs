@@ -95,6 +95,55 @@ pub fn store_read<T: SyncReadableStorageTraits>(store: &T) -> Result<(), Box<dyn
         None
     );
 
+    // Into a caller's buffer: the same bytes as `get_partial`, the buffer must fit the range,
+    // and a missing key leaves the buffer alone.
+    let mut buf = [9u8; 3];
+    assert!(store.get_partial_into(&"a/b".try_into()?, ByteRange::FromStart(1, None), &mut buf)?);
+    assert_eq!(buf, [1, 2, 3]);
+    let mut buf = [9u8; 2];
+    assert!(store.get_partial_into(&"a/b".try_into()?, ByteRange::Suffix(2), &mut buf)?);
+    assert_eq!(buf, [2, 3]);
+    let mut buf = [9u8; 0];
+    assert!(store.get_partial_into(
+        &"a/b".try_into()?,
+        ByteRange::FromStart(4, Some(0)),
+        &mut buf
+    )?);
+    let mut buf = [9u8; 2];
+    assert!(store
+        .get_partial_into(
+            &"a/b".try_into()?,
+            ByteRange::FromStart(1, Some(1)),
+            &mut buf
+        )
+        .is_err());
+    assert!(store
+        .get_partial_into(
+            &"a/b".try_into()?,
+            ByteRange::FromStart(3, Some(2)),
+            &mut buf
+        )
+        .is_err());
+    assert!(!store.get_partial_into(
+        &"notfound".try_into()?,
+        ByteRange::FromStart(0, Some(2)),
+        &mut buf
+    )?);
+    assert_eq!(buf, [9, 9]);
+
+    // A whole value into a caller's buffer, which keeps its capacity across reads.
+    let mut buf = vec![7u8; 16];
+    assert!(store.get_into(&"a/b".try_into()?, &mut buf)?);
+    assert_eq!(buf, [0, 1, 2, 3]);
+    assert!(buf.capacity() >= 16);
+    assert!(store.get_into(&"i/j/k".try_into()?, &mut buf)?);
+    assert_eq!(buf, [0, 1]);
+    assert!(store.get_into(&"a/d/e".try_into()?, &mut buf)?);
+    assert!(buf.is_empty());
+    let mut buf = vec![7u8; 2];
+    assert!(!store.get_into(&"notfound".try_into()?, &mut buf)?);
+    assert_eq!(buf, [7, 7]);
+
     Ok(())
 }
 
