@@ -48,6 +48,15 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         self.0.get_partial(key, byte_range)
     }
 
+    fn get_partial_into(
+        &self,
+        key: &StoreKey,
+        byte_range: ByteRange,
+        buf: &mut Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        self.0.get_partial_into(key, byte_range, buf)
+    }
+
     fn size_key(&self, key: &super::StoreKey) -> Result<Option<u64>, super::StorageError> {
         self.0.size_key(key)
     }

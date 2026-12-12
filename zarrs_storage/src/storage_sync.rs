@@ -55,6 +55,35 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         }
     }
 
+    /// Retrieve partial bytes from a single byte range for a store key into `buf`.
+    ///
+    /// `buf` is cleared and filled with the bytes of the range, growing if it is too small. It
+    /// keeps its capacity, so a caller that passes its buffers back reads without allocating once
+    /// they are large enough. A range open at the end, such as `ByteRange::FromStart(0, None)`,
+    /// reads the rest of the value without a separate request for its size.
+    ///
+    /// Returns `false` if the key is not found, in which case `buf` is unchanged.
+    ///
+    /// The default implementation calls [`get_partial`](Self::get_partial) and copies the bytes
+    /// into `buf`. Stores that can read into caller memory directly should override it.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] if the byte range is invalid for the value, or if there is an
+    /// underlying storage error.
+    fn get_partial_into(
+        &self,
+        key: &StoreKey,
+        byte_range: ByteRange,
+        buf: &mut Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let Some(bytes) = self.get_partial(key, byte_range)? else {
+            return Ok(false);
+        };
+        buf.clear();
+        buf.extend_from_slice(&bytes);
+        Ok(true)
+    }
+
     /// Return the size in bytes of the value at `key`.
     ///
     /// Returns [`None`] if the key is not found.

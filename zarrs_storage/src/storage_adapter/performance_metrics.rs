@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::byte_range::ByteRangeIterator;
+use crate::byte_range::{ByteRange, ByteRangeIterator};
 #[cfg(feature = "async")]
 use crate::{
     AsyncListableStorageTraits, AsyncMaybeBytesIterator, AsyncReadableStorageTraits,
@@ -141,6 +141,21 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
             }
             Ok(None)
         }
+    }
+
+    fn get_partial_into(
+        &self,
+        key: &StoreKey,
+        byte_range: ByteRange,
+        buf: &mut Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let found = self.storage.get_partial_into(key, byte_range, buf)?;
+        if found {
+            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+        }
+        // As for `get_partial_many`, a key found to be empty counts as a read.
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(found)
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
