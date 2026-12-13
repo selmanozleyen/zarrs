@@ -624,6 +624,19 @@ fn read_range(
     file_size: u64,
     byte_range: ByteRange,
 ) -> Result<Bytes, StorageError> {
+    let mut buffer = Vec::new();
+    read_range_into(file, file_size, byte_range, &mut buffer)?;
+    Ok(Bytes::from(buffer))
+}
+
+/// Read `byte_range` of `file` of `file_size` bytes into `buffer`, which is cleared first and
+/// keeps its capacity.
+fn read_range_into(
+    file: &RandomAccessFile,
+    file_size: u64,
+    byte_range: ByteRange,
+    buffer: &mut Vec<u8>,
+) -> Result<(), StorageError> {
     let range = byte_range
         .checked_range(file_size)
         .ok_or_else(|| StorageError::from(InvalidByteRangeError::new(byte_range, file_size)))?;
@@ -631,7 +644,8 @@ fn read_range(
     let length = usize::try_from(range.end - range.start).unwrap();
 
     // Read at position
-    let mut buffer = Vec::with_capacity(length);
+    buffer.clear();
+    buffer.reserve(length);
     let spare = buffer.spare_capacity_mut();
     // SAFETY: We're reading into uninitialised memory, which is safe because
     // read_exact_at will fill all bytes or return an error
@@ -641,7 +655,7 @@ fn read_range(
     unsafe {
         buffer.set_len(length);
     }
-    Ok(Bytes::from(buffer))
+    Ok(())
 }
 
 impl SyncReadableStorageTraits for SyncFilesystemStore {
@@ -685,6 +699,29 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
             return Ok(None);
         };
         read_range(&handle.file, handle.size, byte_range).map(Some)
+    }
+
+    fn get_partial_into(
+        &self,
+        key: &StoreKey,
+        byte_range: ByteRange,
+        buf: &mut Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        #[cfg(target_os = "linux")]
+        if self.inner.options.direct_io {
+            // Direct I/O reads whole aligned pages, so it reads into its own buffer and copies.
+            let Some(bytes) = self.get_partial(key, byte_range)? else {
+                return Ok(false);
+            };
+            buf.clear();
+            buf.extend_from_slice(&bytes);
+            return Ok(true);
+        }
+        let Some(handle) = self.open_or_cached(key)? else {
+            return Ok(false);
+        };
+        read_range_into(&handle.file, handle.size, byte_range, buf)?;
+        Ok(true)
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {

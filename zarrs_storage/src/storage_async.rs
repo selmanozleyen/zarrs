@@ -64,6 +64,34 @@ pub trait AsyncReadableStorageTraits: MaybeSend + MaybeSync {
         }
     }
 
+    /// Retrieve partial bytes from a single byte range for a store key into `buf`.
+    ///
+    /// The async counterpart of
+    /// [`SyncReadableStorageTraits::get_partial_into`](crate::SyncReadableStorageTraits::get_partial_into):
+    /// `buf` is cleared and filled with the bytes of the range, and keeps its capacity.
+    ///
+    /// Returns `false` if the key is not found, in which case `buf` is unchanged.
+    ///
+    /// The default implementation calls [`get_partial`](Self::get_partial) and copies the bytes
+    /// into `buf`. Stores that can read into caller memory directly should override it.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] if the byte range is invalid for the value, or if there is an
+    /// underlying storage error.
+    async fn get_partial_into(
+        &self,
+        key: &StoreKey,
+        byte_range: ByteRange,
+        buf: &mut Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let Some(bytes) = self.get_partial(key, byte_range).await? else {
+            return Ok(false);
+        };
+        buf.clear();
+        buf.extend_from_slice(&bytes);
+        Ok(true)
+    }
+
     /// Return the size in bytes of the value at `key`.
     ///
     /// Returns [`None`] if the key is not found.
