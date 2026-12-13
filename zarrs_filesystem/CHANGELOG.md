@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *Behavioural change*: `SyncFilesystemStore` no longer serialises operations on the same key
   - A read of a key concurrent with a write of that key is now undefined, which is aligned with the `zarrs` store expectations
 - `SyncFilesystemStore` implements `get_partial` directly, rather than through `get_partial_many`
+- *Behavioural change*: with `direct_io`, a nonzero `file_handle_cache_size` now also caches the `O_DIRECT` handles reads use. A file replaced outside the store is subject to the cache's existing invalidation limits, as without direct I/O
 - Bump `itertools` to 0.15.0 and `lru` to 0.19.0
 
 ### Removed
