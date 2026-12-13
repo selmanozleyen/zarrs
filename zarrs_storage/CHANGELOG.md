@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased](https://github.com/zarrs/zarrs/compare/zarrs_storage-v0.4.5...HEAD)
 
 ### Added
+- Add `{Sync,Async}ReadableStorageTraits::get_partial_into`, which reads a byte range into a `Vec<u8>` the caller provides, growing it if needed and keeping its capacity, so a caller can reuse its buffers across reads. An open range such as `ByteRange::FromStart(0, None)` reads a whole value with no separate size request. The defaults read with `get_partial` and copy; `StorageHandle`, `UsageLogStorageAdapter` and `PerformanceMetricsStorageAdapter` forward the sync method
 - Add `ByteRange::{checked_range,checked_range_usize}`, the range of a byte range within bytes of a given length, or `None` if it is out of bounds or overflows
 - Implement `FromStr` for `StoreKey` and `StorePrefix`, preserving `TryFrom<&str>` support
 - Add `PerformanceMetricsStorageAdapter::size_queries`, the number of key size requests
