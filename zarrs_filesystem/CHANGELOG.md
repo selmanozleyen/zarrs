@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased](https://github.com/zarrs/zarrs/compare/zarrs_filesystem-v0.3.14...HEAD)
 
 ### Added
+- Implement `get_partial_into` for `FilesystemStore`: one positioned read into the caller's buffer, through the cached file handle if there is one and sized from it. With direct I/O it reads aligned pages and copies
 - Add `FilesystemStoreOptions::write_atomicity`. Whole-value writes are atomic by default, and `WriteAtomicity::All` also makes partial writes atomic by copying the existing value.
 - Add `FilesystemStoreOptions::write_sync` and implement `flush`. With the default `WriteSync::Deferred`, call `flush` to make completed writes durable.
 

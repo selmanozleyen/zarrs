@@ -95,6 +95,45 @@ pub fn store_read<T: SyncReadableStorageTraits>(store: &T) -> Result<(), Box<dyn
         None
     );
 
+    // Into a caller's buffer: the same bytes as `get_partial`, the buffer keeps its capacity,
+    // an open range reads to the end, and a missing key or a bad range leaves it alone.
+    let mut buf = vec![9u8; 16];
+    assert!(store.get_partial_into(&"a/b".try_into()?, ByteRange::FromStart(1, None), &mut buf)?);
+    assert_eq!(buf, [1, 2, 3]);
+    assert!(buf.capacity() >= 16);
+    assert!(store.get_partial_into(&"a/b".try_into()?, ByteRange::Suffix(2), &mut buf)?);
+    assert_eq!(buf, [2, 3]);
+    assert!(store.get_partial_into(&"a/b".try_into()?, ByteRange::FromStart(0, None), &mut buf)?);
+    assert_eq!(buf, [0, 1, 2, 3]);
+    assert!(store.get_partial_into(
+        &"a/b".try_into()?,
+        ByteRange::FromStart(4, Some(0)),
+        &mut buf
+    )?);
+    assert!(buf.is_empty());
+    let mut buf = vec![9u8; 2];
+    assert!(store
+        .get_partial_into(
+            &"a/b".try_into()?,
+            ByteRange::FromStart(3, Some(2)),
+            &mut buf
+        )
+        .is_err());
+    assert!(!store.get_partial_into(
+        &"notfound".try_into()?,
+        ByteRange::FromStart(0, None),
+        &mut buf
+    )?);
+    assert_eq!(buf, [9, 9]);
+    // A buffer too small for the range grows to it.
+    let mut buf = Vec::new();
+    assert!(store.get_partial_into(
+        &"i/j/k".try_into()?,
+        ByteRange::FromStart(0, None),
+        &mut buf
+    )?);
+    assert_eq!(buf, [0, 1]);
+
     Ok(())
 }
 
@@ -293,6 +332,25 @@ pub async fn async_store_read<T: AsyncReadableStorageTraits>(
             .unwrap(),
         None
     );
+
+    let mut buf = vec![9u8; 16];
+    assert!(
+        store
+            .get_partial_into(&"a/b".try_into()?, ByteRange::FromStart(1, None), &mut buf)
+            .await?
+    );
+    assert_eq!(buf, [1, 2, 3]);
+    assert!(buf.capacity() >= 16);
+    assert!(
+        !store
+            .get_partial_into(
+                &"notfound".try_into()?,
+                ByteRange::FromStart(0, None),
+                &mut buf
+            )
+            .await?
+    );
+    assert_eq!(buf, [1, 2, 3]);
 
     Ok(())
 }
