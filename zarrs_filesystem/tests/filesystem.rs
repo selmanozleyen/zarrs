@@ -356,6 +356,62 @@ fn filesystem_handle_cache_invalidation() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Direct I/O and the handle cache together: a warmed `O_DIRECT` handle must not serve the old
+/// size or bytes after the value is replaced through the store, and it is the cached handle that
+/// serves direct reads.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn direct_io_handle_cache_invalidation() -> Result<(), Box<dyn Error>> {
+    use zarrs_storage::byte_range::ByteRange;
+
+    let tmpfile = tempfile::NamedTempFile::new()?;
+    if try_open_direct_io(tmpfile.path().to_str().unwrap()).is_err() {
+        // Skip this test if direct I/O is not supported
+        return Ok(());
+    }
+    let (_path, store) = store_with(|o| o.direct_io(true).file_handle_cache_size(16))?;
+    let key: StoreKey = "a/b".try_into()?;
+
+    // Not page multiples, so the aligned read has to trim to the value's size.
+    let old: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    store.set(&key, old.clone().into())?;
+    assert_eq!(
+        store
+            .get_partial(&key, ByteRange::FromStart(100, Some(50)))?
+            .unwrap(),
+        old[100..150]
+    );
+
+    // Larger, with different bytes, through the same store.
+    let new: Vec<u8> = (0..9000u32).map(|i| (i % 241) as u8 ^ 0x5a).collect();
+    store.set(&key, new.clone().into())?;
+    assert_eq!(store.size_key(&key)?, Some(9000));
+    // Past the old end, and a suffix of the new value.
+    assert_eq!(
+        store
+            .get_partial(&key, ByteRange::FromStart(4096, Some(4000)))?
+            .unwrap(),
+        new[4096..8096]
+    );
+    assert_eq!(
+        store.get_partial(&key, ByteRange::Suffix(10))?.unwrap(),
+        new[8990..]
+    );
+
+    // The cached direct handle serves reads after the file is gone behind the store's back.
+    std::fs::remove_file(store.key_to_fspath(&key))?;
+    assert_eq!(
+        store
+            .get_partial(&key, ByteRange::FromStart(0, Some(16)))?
+            .unwrap(),
+        new[..16]
+    );
+    store.erase(&key)?;
+    assert!(store.get(&key)?.is_none());
+    Ok(())
+}
+
 /// Prove the cached handle is actually reused: delete the file behind the store's back and check
 /// that reads still succeed from the retained file handle (POSIX unlink semantics).
 #[cfg(unix)]
