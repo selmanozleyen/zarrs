@@ -1,12 +1,4 @@
-//! A read-only storage adapter that serves keys from references into another store.
-//!
-//! Each key of the adapter is either inline bytes or a byte range of a key of an inner store.
-//! This is the model of [kerchunk](https://fsspec.github.io/kerchunk/spec.html) references:
-//! the metadata of an array is held inline and each chunk points at `(target, offset, length)` in
-//! some file.
-//!
-//! A byte range requested for a key becomes the matching byte range of its target, so partial
-//! reads (e.g. of a shard index and its inner chunks) reach the inner store as partial reads.
+//! A read-only storage adapter serving keys from [kerchunk](https://fsspec.github.io/kerchunk/spec.html)-style references into another store.
 
 use std::collections::HashMap;
 use std::sync::Arc;
