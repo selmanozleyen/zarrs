@@ -39,7 +39,9 @@ pub enum Reference {
 
 /// A read-only storage adapter that serves each key from a [`Reference`] into an inner store.
 ///
-/// Keys that are not in the references are not found. Writes return [`StorageError::ReadOnly`].
+/// Keys that are not in the references are not found. A reference whose target is not found is an
+/// error, not a missing key, so it is never read as a fill value. Writes return
+/// [`StorageError::ReadOnly`].
 #[derive(Debug)]
 pub struct ReferenceStorageAdapter<TStorage: ?Sized> {
     storage: Arc<TStorage>,
@@ -69,12 +71,18 @@ fn map_range(
     offset: u64,
     length: u64,
 ) -> Result<ByteRange, InvalidByteRangeError> {
-    let range = byte_range
-        .checked_range(length)
-        .ok_or_else(|| InvalidByteRangeError::new(byte_range, length))?;
+    let invalid = || InvalidByteRangeError::new(byte_range, length);
+    let range = byte_range.checked_range(length).ok_or_else(invalid)?;
+    offset.checked_add(length).ok_or_else(invalid)?;
     Ok(ByteRange::FromStart(
         offset + range.start,
         Some(range.end - range.start),
+    ))
+}
+
+fn missing_target(key: &StoreKey, target: &StoreKey) -> StorageError {
+    StorageError::Other(format!(
+        "reference {key} points at {target}, which is not found"
     ))
 }
 
@@ -136,7 +144,9 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
             ))),
             Some(Resolved::Target(target, byte_ranges)) => self
                 .storage
-                .get_partial_many(target, Box::new(byte_ranges.into_iter())),
+                .get_partial_many(target, Box::new(byte_ranges.into_iter()))?
+                .ok_or_else(|| missing_target(key, target))
+                .map(Some),
         }
     }
 
@@ -155,7 +165,11 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
                 Ok(true)
             }
             Some(Resolved::Target(target, byte_ranges)) => {
-                self.storage.get_partial_into(target, byte_ranges[0], buf)
+                if self.storage.get_partial_into(target, byte_ranges[0], buf)? {
+                    Ok(true)
+                } else {
+                    Err(missing_target(key, target))
+                }
             }
         }
     }
@@ -164,7 +178,11 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         match self.reference_size(key) {
             None => Ok(None),
             Some(Ok(size)) => Ok(Some(size)),
-            Some(Err(target)) => self.storage.size_key(target),
+            Some(Err(target)) => self
+                .storage
+                .size_key(target)?
+                .ok_or_else(|| missing_target(key, target))
+                .map(Some),
         }
     }
 
@@ -223,11 +241,12 @@ impl<TStorage: ?Sized + AsyncReadableStorageTraits> AsyncReadableStorageTraits
                     .into_iter()
                     .map(move |byte_range| slice_inline(bytes, byte_range)),
             )))),
-            Some(Resolved::Target(target, byte_ranges)) => {
-                self.storage
-                    .get_partial_many(target, Box::new(byte_ranges.into_iter()))
-                    .await
-            }
+            Some(Resolved::Target(target, byte_ranges)) => self
+                .storage
+                .get_partial_many(target, Box::new(byte_ranges.into_iter()))
+                .await?
+                .ok_or_else(|| missing_target(key, target))
+                .map(Some),
         }
     }
 
@@ -246,9 +265,15 @@ impl<TStorage: ?Sized + AsyncReadableStorageTraits> AsyncReadableStorageTraits
                 Ok(true)
             }
             Some(Resolved::Target(target, byte_ranges)) => {
-                self.storage
+                if self
+                    .storage
                     .get_partial_into(target, byte_ranges[0], buf)
-                    .await
+                    .await?
+                {
+                    Ok(true)
+                } else {
+                    Err(missing_target(key, target))
+                }
             }
         }
     }
@@ -257,7 +282,12 @@ impl<TStorage: ?Sized + AsyncReadableStorageTraits> AsyncReadableStorageTraits
         match self.reference_size(key) {
             None => Ok(None),
             Some(Ok(size)) => Ok(Some(size)),
-            Some(Err(target)) => self.storage.size_key(target).await,
+            Some(Err(target)) => self
+                .storage
+                .size_key(target)
+                .await?
+                .ok_or_else(|| missing_target(key, target))
+                .map(Some),
         }
     }
 
@@ -334,6 +364,22 @@ mod tests {
                 "c/2".try_into().unwrap(),
                 Reference::Whole("missing.bin".try_into().unwrap()),
             ),
+            (
+                "c/4".try_into().unwrap(),
+                Reference::Range {
+                    target: "missing.bin".try_into().unwrap(),
+                    offset: 0,
+                    length: 4,
+                },
+            ),
+            (
+                "c/5".try_into().unwrap(),
+                Reference::Range {
+                    target: "data.bin".try_into().unwrap(),
+                    offset: u64::MAX - 1,
+                    length: 4,
+                },
+            ),
         ]);
         ReferenceStorageAdapter::new(Arc::new(inner), references)
     }
@@ -401,12 +447,26 @@ mod tests {
             &[99u8][..]
         );
 
-        // Unreferenced keys and missing targets are not found
+        // Unreferenced keys are not found
         assert!(store.get(&key("c/3")).unwrap().is_none());
-        assert!(store.get(&key("c/2")).unwrap().is_none());
         assert!(!store
             .get_partial_into(&key("c/3"), ByteRange::FromStart(0, None), &mut buf)
             .unwrap());
+
+        // A missing target is an error, never a missing key (which would read as a fill value)
+        for k in ["c/2", "c/4"] {
+            assert!(store.get(&key(k)).is_err());
+            assert!(store
+                .get_partial_into(&key(k), ByteRange::FromStart(0, Some(1)), &mut buf)
+                .is_err());
+        }
+        assert!(store.size_key(&key("c/2")).is_err());
+
+        // A reference past u64::MAX is an invalid range, not an overflow
+        assert!(matches!(
+            store.get(&key("c/5")),
+            Err(StorageError::InvalidByteRangeError(_))
+        ));
 
         // Read-only
         assert!(matches!(
@@ -463,6 +523,23 @@ mod tests {
                 .await
                 .unwrap(),
             Some(20)
+        );
+        for k in ["c/2", "c/4"] {
+            let k = StoreKey::new(k).unwrap();
+            assert!(AsyncReadableStorageTraits::get(&store, &k).await.is_err());
+            assert!(AsyncReadableStorageTraits::get_partial_into(
+                &store,
+                &k,
+                ByteRange::FromStart(0, Some(1)),
+                &mut buf
+            )
+            .await
+            .is_err());
+        }
+        assert!(
+            AsyncReadableStorageTraits::size_key(&store, &StoreKey::new("c/2").unwrap())
+                .await
+                .is_err()
         );
     }
 }
