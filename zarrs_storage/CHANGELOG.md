@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Move `NodeName`, `NodeNameError`, `NodePath`, and `NodePathError` from `zarrs` into `zarrs_storage`
 - **Breaking**: Writable storage implementations must provide `flush`, a durability barrier for completed writes. See the [implementer contract](https://docs.rs/zarrs_storage/latest/zarrs_storage/trait.SyncWritableStorageTraits.html#implementing-flush).
 - Add `DeferredWriteStorageAdapter`. Reads see staged writes immediately, and `flush` applies them to the target store.
+- Add `ReferenceStorageAdapter`, a read-only adapter that serves each key from inline bytes or a byte range of a key of an inner store (kerchunk-style references). Byte ranges of a key become byte ranges of its target, including `get_partial_into`
 
 ### Changed
 - **Breaking**: Re-export `MaybeSend` and `MaybeSync` from the `maybe_send_sync` crate
