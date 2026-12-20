@@ -612,6 +612,10 @@ impl SyncFilesystemStore {
                 //     })?;
 
                 let offset = usize::try_from(start - *intersected_pages_start).unwrap();
+                // A cached file size can be stale if the file shrank outside the store.
+                if offset + length > bytes.len() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
                 Ok(bytes.slice(offset..offset + length))
             })
             .collect::<Vec<_>>();

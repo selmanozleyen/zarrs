@@ -412,6 +412,35 @@ fn direct_io_handle_cache_invalidation() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A file truncated behind the store's back keeps its cached size; a read past the new end is an
+/// error, not a panic.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn direct_io_handle_cache_truncated_file() -> Result<(), Box<dyn Error>> {
+    use zarrs_storage::byte_range::ByteRange;
+
+    let tmpfile = tempfile::NamedTempFile::new()?;
+    if try_open_direct_io(tmpfile.path().to_str().unwrap()).is_err() {
+        return Ok(());
+    }
+    let (_path, store) = store_with(|o| o.direct_io(true).file_handle_cache_size(16))?;
+    let key: StoreKey = "a/b".try_into()?;
+    store.set(&key, vec![7u8; 9000].into())?;
+    assert!(store
+        .get_partial(&key, ByteRange::FromStart(8000, Some(100)))?
+        .is_some());
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(store.key_to_fspath(&key))?
+        .set_len(100)?;
+    assert!(store
+        .get_partial(&key, ByteRange::FromStart(8000, Some(100)))
+        .is_err());
+    Ok(())
+}
+
 /// Prove the cached handle is actually reused: delete the file behind the store's back and check
 /// that reads still succeed from the retained file handle (POSIX unlink semantics).
 #[cfg(unix)]
