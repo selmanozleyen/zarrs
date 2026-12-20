@@ -243,6 +243,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Breaking**: Remove `SubchunkWriteOrder::Random`; use `SubchunkWriteOrder::Unordered` for the same behaviour
 - Expose `ShardingCodecBound` and the generic `ShardingPartialDecoder<T>` API (supporting both sync and async) for low-level encoded subchunk access (see `sharding` module docs)
   - **Breaking**: `ShardingCodec::{compact,decode_into}` move to `ShardingCodecBound`, and `ShardingCodec::decode_index` is removed
+- Add `SubchunkLocator`, the byte range of an innermost subchunk of a possibly nested sharded store value by store key, with decoded shard indexes kept in a cache bounded in bytes
 - Support efficient asynchronous partial encoding, and partial encoding with generic indexers
 - Limit partial-encode subchunk concurrency and split the concurrent target between subchunks and their inner codecs, including async partial encoding
 - Avoid copying each encoded inner chunk
