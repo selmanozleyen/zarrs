@@ -1,0 +1,13 @@
+layout	state	rep	ms	mib	mib_per_s
+unsharded	warm	0	11.95	64.00	5355
+unsharded	evicted:drop_caches	0	50.21	64.00	1275
+sharded	warm	0	13.60	64.00	4705
+sharded	evicted:drop_caches	0	38.26	64.00	1673
+unsharded	warm	1	15.30	64.00	4182
+unsharded	evicted:drop_caches	1	48.39	64.00	1323
+sharded	warm	1	13.80	64.00	4638
+sharded	evicted:drop_caches	1	33.57	64.00	1906
+unsharded	warm	2	14.10	64.00	4540
+unsharded	evicted:drop_caches	2	50.13	64.00	1277
+sharded	warm	2	14.28	64.00	4480
+sharded	evicted:drop_caches	2	40.87	64.00	1566

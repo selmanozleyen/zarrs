@@ -1,0 +1,23 @@
+codec | selection | arm | boxes or indexers | median us | min us | max us
+uncompressed | [:, ::2] | A boxes (#50) | 512 | 18642 | 18093 | 21979
+uncompressed | [:, ::2] | B indexer, partial decoder | 1 | 26626 | 25911 | 33585
+uncompressed | [:, ::2] | B2 indexer, whole decode | 1 | 14497 | 13299 | 17121
+uncompressed | oindex[64 rows, 64 cols] | A boxes (#50) | 3717 | 3030 | 2940 | 3681
+uncompressed | oindex[64 rows, 64 cols] | B indexer, partial decoder | 1 | 179 | 175 | 226
+uncompressed | oindex[64 rows, 64 cols] | B2 indexer, whole decode | 1 | 92 | 90 | 142
+uncompressed | oindex[64 rows, :] | A boxes (#50) | 62 | 513 | 463 | 715
+uncompressed | oindex[64 rows, :] | B indexer, partial decoder | 1 | 57 | 45 | 96
+uncompressed | oindex[64 rows, :] | B2 indexer, whole decode | 1 | 24 | 19 | 52
+zstd | [:, ::2] | A boxes (#50) | 512 | 20221 | 18234 | 31613
+zstd | [:, ::2] | B indexer, partial decoder | 1 | 70049 | 63482 | 91826
+zstd | [:, ::2] | B2 indexer, whole decode | 1 | 19189 | 18415 | 24432
+zstd | oindex[64 rows, 64 cols] | A boxes (#50) | 3584 | 5218 | 5162 | 5442
+zstd | oindex[64 rows, 64 cols] | B indexer, partial decoder | 1 | 3637 | 3540 | 3729
+zstd | oindex[64 rows, 64 cols] | B2 indexer, whole decode | 1 | 2829 | 2787 | 2893
+zstd | oindex[64 rows, :] | A boxes (#50) | 58 | 2803 | 2722 | 2896
+zstd | oindex[64 rows, :] | B indexer, partial decoder | 1 | 3376 | 3260 | 3504
+zstd | oindex[64 rows, :] | B2 indexer, whole decode | 1 | 2743 | 2672 | 3154
+
+prove only, [:, ::2] over 1024 x W, 1024 x 1024 chunks | boxes A | ms A | boxes B | ms B
+W=10240 | 5120 | 179.1 | 10 | 0.009
+W=102400 | 51200 | 18531.2 | 100 | 0.069

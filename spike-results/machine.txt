@@ -1,0 +1,30 @@
+date: 2026-12-20T10:37:16Z
+kernel: 6.18.44-fc-v3140
+nproc: 4
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Processor @ 2.30GHz
+Thread(s) per core:                      1
+Core(s) per socket:                      4
+Socket(s):                               1
+Hypervisor vendor:                       KVM
+L3 cache:                                504 MiB (1 instance)
+
+free -h:
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       418Mi        14Gi        16Mi       1.5Gi        15Gi
+Swap:             0B          0B          0B
+
+df -T /var/tmp/spike (data dir, local ext4 on virtio disk /dev/vda, not tmpfs):
+Filesystem     Type 1K-blocks     Used Available Use% Mounted on
+/dev/vda       ext4 264212084 10515624  61564964  15% /
+
+rustc: rustc 1.97.0 (2d8144b78 2026-07-07)
+cargo: cargo 1.97.0 (c980f4866 2026-06-30)
+
+commits run:
+  coalesce: 121f157516bee309bcc34d9e40ef116627798db3 (7abe9a61 + Linux eviction)
+  async:    460bb691fab97b81f58d151398540e45fe967697
+  indexer:  a3724465dd1220c8500a08e0af36d189b5d13ea6
+
+notes: cloud VM (Firecracker guest), 4 vCPU, nothing else running during timing (ps: top process <1% CPU).
+page-cache eviction: sync; echo 3 > /proc/sys/vm/drop_caches as root (guest page cache only; any host-side cache of the virtio disk is out of reach).

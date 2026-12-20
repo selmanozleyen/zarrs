@@ -1,0 +1,7 @@
+latency  arm           median_ms  min_ms  max_ms  requests
+1 ms     spy (#55)          15.8    14.2    18.9  272
+1 ms     zarrs-index        15.6    13.7    16.9  272
+1 ms     zarrs-decode       15.6    14.6    17.0  272
+5 ms     spy (#55)          36.1    33.8    37.2  272
+5 ms     zarrs-index        36.0    33.6    39.2  272
+5 ms     zarrs-decode       36.5    35.2    37.9  272
