@@ -127,7 +127,7 @@ criterion = { version = "0.8.1", features = ["async_tokio"] }
 serial_test = "3.5.0"
 tempfile = "3"
 testing_logger = "0.1.1"
-tokio = { version = "1.34.0", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.34.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
 walkdir = "2.3.2"
 zarrs_filesystem.workspace = true
 
@@ -261,3 +261,7 @@ required-features = ["ndarray"]
 [[test]]
 name = "sharding_nondivisible"
 required-features = ["transpose"]
+
+[[example]]
+name = "spike_async_index"
+required-features = ["async"]
