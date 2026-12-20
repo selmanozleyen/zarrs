@@ -10,4 +10,5 @@ pub mod sync_to_async;
 pub mod coalescing;
 pub mod deferred_write;
 pub mod performance_metrics;
+pub mod reference;
 pub mod usage_log;
