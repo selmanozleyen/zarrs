@@ -4,8 +4,11 @@
 //! - `partial`: zarrs' partial decoder (the bytes codec reads one range per contiguous run).
 //! - `gap=N`: the partial decoder over `CoalescingStorageAdapter` with a max gap of N bytes.
 //!
-//! Usage: `spike_uncompressed_partial <dir> [reps] [cold]`. `cold` runs `sudo -n purge` before each
-//! pass (macOS). Prints one TSV line per (layout, selection, method, rep).
+//! Usage: `spike_uncompressed_partial <dir> [reps] [cold|check]`. `cold` evicts the page cache before
+//! each pass: `sudo -n purge` on macOS; on Linux `sync; echo 3 > /proc/sys/vm/drop_caches` (directly
+//! as root, else through `sudo -n`), falling back to `posix_fadvise(POSIX_FADV_DONTNEED)` on every
+//! file under `<dir>`. `check` times a read of every file under `<dir>` warm, then right after an
+//! eviction, and exits. Prints one TSV line per (layout, selection, method, rep).
 #![allow(missing_docs, clippy::cast_possible_truncation, clippy::too_many_lines)]
 
 use std::sync::Arc;
@@ -59,6 +62,42 @@ fn cols(selection: &str) -> std::ops::Range<u64> {
     if selection == "elem" { 7..8 } else { 0..COLS }
 }
 
+/// Evict the files under `root` from the page cache. Returns the mechanism that worked.
+fn evict(root: &std::path::Path) -> Result<&'static str, Box<dyn std::error::Error>> {
+    use std::process::{Command, Stdio};
+    if cfg!(target_os = "macos") {
+        Command::new("sudo").args(["-n", "/usr/sbin/purge"]).status()?;
+        return Ok("purge");
+    }
+    let drop = "sync; echo 3 > /proc/sys/vm/drop_caches";
+    let quiet = |c: &mut Command| c.stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if quiet(Command::new("sh").args(["-c", drop])) {
+        return Ok("drop_caches");
+    }
+    if quiet(Command::new("sudo").args(["-n", "sh", "-c", drop])) {
+        return Ok("sudo drop_caches");
+    }
+    let fadvise = "import os, sys\n\
+        for d, _, fs in os.walk(sys.argv[1]):\n\
+        \x20   for f in fs:\n\
+        \x20       fd = os.open(os.path.join(d, f), os.O_RDONLY)\n\
+        \x20       os.fsync(fd); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)\n";
+    let ok = Command::new("python3").args(["-c", fadvise]).arg(root).status()?.success();
+    if ok { Ok("fadvise") } else { Err("no page-cache eviction worked".into()) }
+}
+
+/// Read every file under `root` whole; returns (ms, MiB).
+fn read_all(root: &std::path::Path) -> (f64, f64) {
+    let start = Instant::now();
+    let mut bytes = 0usize;
+    for e in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        if e.file_type().is_file() {
+            bytes += std::fs::read(e.path()).unwrap().len();
+        }
+    }
+    (start.elapsed().as_secs_f64() * 1e3, bytes as f64 / (1 << 20) as f64)
+}
+
 fn write(dir: &std::path::Path, sharded: bool) -> Result<(), Box<dyn std::error::Error>> {
     let store = Arc::new(FilesystemStore::new(dir)?);
     let mut builder = ArrayBuilder::new(
@@ -83,8 +122,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::path::PathBuf::from(&args[1]);
     let reps: usize = args.get(2).map_or(5, |r| r.parse().unwrap());
     let cold = args.get(3).is_some_and(|c| c == "cold");
+    let check = args.get(3).is_some_and(|c| c == "check");
     let resources = Resources::default();
     let mut state = seed();
+
+    if check {
+        for layout in ["unsharded", "sharded"] {
+            let dir = root.join(layout);
+            if !dir.join("a/zarr.json").exists() {
+                write(&dir, layout == "sharded")?;
+            }
+        }
+        println!("layout\tstate\trep\tms\tmib\tmib_per_s");
+        for rep in 0..reps {
+            for layout in ["unsharded", "sharded"] {
+                let dir = root.join(layout);
+                read_all(&dir); // make sure it is resident
+                let (ms, mib) = read_all(&dir);
+                println!("{layout}\twarm\t{rep}\t{ms:.2}\t{mib:.2}\t{:.0}", mib / ms * 1e3);
+                let how = evict(&root)?;
+                let (ms, mib) = read_all(&dir);
+                println!("{layout}\tevicted:{how}\t{rep}\t{ms:.2}\t{mib:.2}\t{:.0}", mib / ms * 1e3);
+            }
+        }
+        return Ok(());
+    }
 
     println!("layout\tselection\tmethod\trep\tms\treads\tmib_read");
     for layout in ["unsharded", "sharded"] {
@@ -155,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 methods.rotate_left(k);
                 for m in methods {
                     if cold {
-                        std::process::Command::new("sudo").args(["-n", "/usr/sbin/purge"]).status()?;
+                        evict(&root)?;
                     }
                     metrics.reset();
                     let start = Instant::now();
