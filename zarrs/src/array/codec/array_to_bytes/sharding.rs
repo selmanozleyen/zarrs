@@ -84,8 +84,10 @@ mod sharding_partial_decoder_sync;
 mod sharding_partial_encoder;
 #[cfg(feature = "async")]
 mod sharding_partial_encoder_async;
+mod subchunk_locator;
 
 pub use sharding_partial_decoder_sync::ShardingPartialDecoder;
+pub use subchunk_locator::SubchunkLocator;
 
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
