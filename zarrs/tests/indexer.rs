@@ -408,6 +408,19 @@ async fn async_indexer_array_subsets_fixed() {
 
     let codecs: Vec<(Arc<dyn UnboundArrayToBytesCodecTraits>, bool)> = vec![
         (Arc::new(BytesCodec::little()), true),
+        // The box list reaches the sharding codec as boxes
+        (
+            ShardingCodecBuilder::new(
+                vec![
+                    NonZeroU64::new(1).unwrap(),
+                    NonZeroU64::new(2).unwrap(),
+                    NonZeroU64::new(2).unwrap(),
+                ],
+                &data_type::float32(),
+            )
+            .build_arc(),
+            true,
+        ),
         (
             Arc::new(CodecChain::new(
                 vec![
@@ -531,6 +544,20 @@ async fn async_indexer_array_subsets_variable() {
     ];
     let codecs: Vec<(Arc<dyn UnboundArrayToBytesCodecTraits>, bool)> = vec![
         (Arc::new(VlenCodec::default()), true),
+        // The box list reaches the sharding codec as boxes
+        (
+            ShardingCodecBuilder::new(
+                vec![
+                    NonZeroU64::new(1).unwrap(),
+                    NonZeroU64::new(2).unwrap(),
+                    NonZeroU64::new(2).unwrap(),
+                ],
+                &data_type::string(),
+            )
+            .array_to_bytes_codec(Arc::new(VlenCodec::default()))
+            .build_arc(),
+            true,
+        ),
         (
             Arc::new(CodecChain::new(
                 vec![
