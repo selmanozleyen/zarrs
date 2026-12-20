@@ -261,3 +261,7 @@ required-features = ["ndarray"]
 [[test]]
 name = "sharding_nondivisible"
 required-features = ["transpose"]
+
+[[example]]
+name = "spike_indexer"
+required-features = ["zstd"]

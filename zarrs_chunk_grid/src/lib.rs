@@ -15,6 +15,8 @@ pub use array_subset::{ArraySubset, ArraySubsetError};
 
 mod indexer;
 pub use indexer::{Indexer, IndexerError, IndexerIterator};
+mod orthogonal_indexer;
+pub use orthogonal_indexer::OrthogonalIndexer;
 
 mod chunk_shape_traits;
 pub use chunk_shape_traits::ChunkShapeTraits;

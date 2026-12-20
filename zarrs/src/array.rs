@@ -59,7 +59,7 @@ pub use zarrs_chunk_grid::{
     ArrayIndices, ArrayShape, ArraySubset, ArraySubsetError, ArraySubsetTraits, ChunkGrid,
     ChunkGridCreateError, ChunkGridExt, ChunkGridTraits, ChunkGridTraitsIterators, ChunkShape,
     ChunkShapeTraits, IncompatibleDimensionError, IncompatibleDimensionalityError, Indexer,
-    IndexerError, iterators,
+    IndexerError, OrthogonalIndexer, iterators,
 };
 pub use zarrs_chunk_key_encoding::{ChunkKeyEncoding, ChunkKeyEncodingExt, ChunkKeyEncodingTraits};
 pub use zarrs_codec::{
