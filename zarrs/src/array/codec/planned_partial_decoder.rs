@@ -165,7 +165,9 @@ pub struct PlannedArrayPartialDecoder<H: ?Sized> {
     io_hint: driver::SyncIoHint,
 }
 
-fn expect_prepared_value(value: TaskValue<'_>) -> Result<Arc<dyn PreparedDecoder>, CodecError> {
+pub(crate) fn expect_prepared_value(
+    value: TaskValue<'_>,
+) -> Result<Arc<dyn PreparedDecoder>, CodecError> {
     if let TaskValue::Prepared(prepared) = value {
         Ok(prepared)
     } else {

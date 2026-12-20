@@ -7,11 +7,14 @@
 //! [`Resources::sync_io_pool_threshold`], and the rest run with [`drive_chunks_on_pool`].
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rayon::iter::ParallelIterator;
 use zarrs_chunk_grid::Indexer;
-use zarrs_codec::plan::{ByteSource, DecodeRequest, PlanIndexer, TaskTarget};
+use zarrs_codec::plan::{
+    ByteSource, DecodeRequest, PlanIndexer, PrepareDecode, PreparedDecoder, TaskTarget, TaskValue,
+};
 use zarrs_codec::{
     ArrayBytesTarget, ArrayCodecTraits, ArrayToBytesCodecTraits, CodecOptions, CowBytes,
     copy_fill_value_into,
@@ -19,12 +22,13 @@ use zarrs_codec::{
 use zarrs_storage::{Bytes, ReadHints, StoreKey, SyncReadableStorageTraits};
 
 use super::{
-    ChunkIoProbe, ChunkIoSample, ChunkWork, SyncIoHint, drive_chunks_on_pool, drive_with_io_hint,
+    ChunkIoProbe, ChunkIoSample, ChunkWork, SyncIoHint, drive_chunks_on_pool,
+    drive_prepare_then_with_io_hint, drive_with_io_hint,
 };
 use crate::IntoConcurrentLimitIterator;
 use crate::array::codec::CodecIoError;
 use crate::array::codec::planned_partial_decoder::{
-    fixed_decoded_elem_size, plan_and_drive_ranged_whole_decode_into_sync,
+    expect_prepared_value, fixed_decoded_elem_size, plan_and_drive_ranged_whole_decode_into_sync,
     should_ranged_whole_decode,
 };
 use crate::array::concurrency::ChunkConcurrency;
@@ -64,6 +68,38 @@ pub struct ChunkRead<'a> {
     ///
     /// The targets of the chunks of a read must be disjoint.
     pub target: ArrayBytesTarget<'a>,
+    /// A slot for the chunk's prepared decoder, kept by the caller across reads of a chunk that
+    /// does not change (see [`PreparedSlot`]).
+    pub prepared: Option<&'a PreparedSlot>,
+}
+
+/// A chunk's prepared decoder, kept across partial reads of a chunk that does not change.
+///
+/// A partial read of a chunk fills an empty slot with its prepared decoder if that decoder still
+/// reads the chunk (for a shard: its decoded index), and plans from a filled slot without
+/// preparing it again. A decoder that holds all of the chunk (a whole fetched chunk) or knows it
+/// is missing is not kept, so a slot holds no chunk data and a chunk written later is seen.
+#[derive(Debug, Default)]
+pub struct PreparedSlot(OnceLock<Arc<dyn PreparedDecoder>>);
+
+impl PreparedSlot {
+    /// Create an empty slot.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if the slot holds a prepared decoder.
+    #[must_use]
+    pub fn is_filled(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    fn fill(&self, prepared: &Arc<dyn PreparedDecoder>) {
+        if prepared.needs_external_io() {
+            let _ = self.0.set(Arc::clone(prepared));
+        }
+    }
 }
 
 /// Retrieve the elements of each of `reads` into its target with the codecs `codecs`, reading the
@@ -239,10 +275,59 @@ impl ChunkReader<'_> {
                 indexer: PlanIndexer::Borrowed(read.indexer),
                 target: TaskTarget::Into(read.target.reborrow()),
             };
-            let task =
-                codec.plan_decode(ByteSource::external(), &read.shape, request, self.options)?;
             let io_hint = SyncIoHint::default();
-            let result = drive_with_io_hint(task, &handle, self.options, resources, &io_hint);
+            let prepared = read.prepared.and_then(|slot| slot.0.get().cloned());
+            let result = match (read.prepared, prepared) {
+                (_, Some(prepared)) => drive_with_io_hint(
+                    prepared.plan_decode(request, self.options)?,
+                    &handle,
+                    self.options,
+                    resources,
+                    &io_hint,
+                ),
+                (None, None) => drive_with_io_hint(
+                    codec.plan_decode(
+                        ByteSource::external(),
+                        &read.shape,
+                        request,
+                        self.options,
+                    )?,
+                    &handle,
+                    self.options,
+                    resources,
+                    &io_hint,
+                ),
+                (Some(slot), None) => {
+                    match codec.prepare_decode(ByteSource::external(), &read.shape, self.options)? {
+                        PrepareDecode::Ready(prepared) => {
+                            slot.fill(&prepared);
+                            drive_with_io_hint(
+                                prepared.plan_decode(request, self.options)?,
+                                &handle,
+                                self.options,
+                                resources,
+                                &io_hint,
+                            )
+                        }
+                        // One drive, so the index and data reads share prefetch and version state
+                        PrepareDecode::Plan(task) => drive_prepare_then_with_io_hint::<(), _, _>(
+                            task,
+                            &handle,
+                            self.options,
+                            resources,
+                            Some(&io_hint),
+                            |value| {
+                                let prepared = expect_prepared_value(value)?;
+                                slot.fill(&prepared);
+                                Ok(ControlFlow::Continue(
+                                    prepared.plan_decode(request, self.options)?,
+                                ))
+                            },
+                        )
+                        .map(|_| TaskValue::None),
+                    }
+                }
+            };
             if let Some((probe, sample)) = sample {
                 probe.end_measured(sample, io_hint.measured_io_ns());
             }
@@ -370,6 +455,7 @@ mod tests {
                         _ => chunk_boxes,
                     },
                     target: ArrayBytesTarget::from(view),
+                    prepared: None,
                 });
             }
             let resources = Resources::default()
@@ -422,6 +508,7 @@ mod tests {
             shape: array.chunk_shape(&[1, 0])?,
             indexer: &boxes,
             target: ArrayBytesTarget::from(view),
+            prepared: None,
         };
         let err = retrieve_chunks_into(
             &array.codecs_bound(),
@@ -433,6 +520,97 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.key, key);
         assert!(err.to_string().starts_with(key.as_str()), "{err}");
+        Ok(())
+    }
+
+    /// Read `boxes` of the chunk at `chunk` of `array` twice with one prepared slot, returning the
+    /// output and the store requests of each read.
+    fn read_twice_with_slot(
+        array: &crate::array::Array<MemoryStore>,
+        store: Arc<MemoryStore>,
+        chunk: &[u64],
+        boxes: &Vec<ArraySubset>,
+        slot: &PreparedSlot,
+    ) -> Result<(Vec<u16>, [usize; 2]), Box<dyn std::error::Error>> {
+        use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
+
+        let metrics = Arc::new(PerformanceMetricsStorageAdapter::new(store));
+        let storage: Arc<dyn SyncReadableStorageTraits> = metrics.clone();
+        let len = usize::try_from(Indexer::len(boxes))?;
+        let mut requests = [0; 2];
+        let mut output = vec![0u8; len * 2];
+        for requests in &mut requests {
+            // SAFETY: this is the only view of `output`
+            let view = unsafe {
+                ArrayBytesFixedDisjointView::new(
+                    UnsafeCellSlice::new(&mut output),
+                    2,
+                    &[len as u64],
+                    ArraySubset::new_with_shape(vec![len as u64]),
+                )?
+            };
+            let before = metrics.reads();
+            retrieve_chunks_into(
+                &array.codecs_bound(),
+                &storage,
+                vec![ChunkRead {
+                    key: array.chunk_key(chunk)?,
+                    shape: array.chunk_shape(chunk)?,
+                    indexer: boxes,
+                    target: ArrayBytesTarget::from(view),
+                    prepared: Some(slot),
+                }],
+                &CodecOptions::default(),
+                &Resources::default(),
+            )?;
+            *requests = metrics.reads() - before;
+        }
+        let output = output
+            .chunks_exact(2)
+            .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+            .collect();
+        Ok((output, requests))
+    }
+
+    /// A shard's slot keeps its index, so a second read skips the index request. A missing shard
+    /// and a compressed unsharded chunk leave the slot empty.
+    #[test]
+    fn retrieve_chunks_into_keeps_only_shard_indexes() -> Result<(), Box<dyn std::error::Error>> {
+        let boxes = vec![
+            ArraySubset::new_with_ranges(&[1..2, 0..8]),
+            ArraySubset::new_with_ranges(&[6..7, 0..8]),
+        ];
+        let data: Vec<u16> = (0..64).collect();
+        let expected = [&data[8..16], &data[48..56]].concat();
+        for sharded in [true, false] {
+            let store = Arc::new(MemoryStore::default());
+            let mut builder = ArrayBuilder::new(vec![16, 8], vec![8, 8], data_type::uint16(), 7u16);
+            if sharded {
+                builder.subchunk_shape(vec![2, 8]);
+            } else {
+                // Partially decoded by decoding the whole chunk, which its slot must not keep
+                builder.bytes_to_bytes_codecs(vec![Arc::new(crate::array::codec::ZstdCodec::new(
+                    1, false,
+                ))]);
+            }
+            let array = builder.build(store.clone(), "/array")?;
+            array.store_array_subset(&[0..8, 0..8], &data, &Resources::default())?;
+
+            let slot = PreparedSlot::new();
+            let (output, requests) =
+                read_twice_with_slot(&array, store.clone(), &[0, 0], &boxes, &slot)?;
+            assert_eq!(output, expected);
+            assert_eq!(slot.is_filled(), sharded);
+            if sharded {
+                assert_eq!(requests[0], requests[1] + 1, "{requests:?}");
+            }
+
+            // Chunk 1 was never written
+            let slot = PreparedSlot::new();
+            let (output, _) = read_twice_with_slot(&array, store, &[1, 0], &boxes, &slot)?;
+            assert_eq!(output, vec![7u16; 16]);
+            assert!(!slot.is_filled());
+        }
         Ok(())
     }
 }

@@ -15,7 +15,7 @@ mod offload;
 mod prefetch;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use chunk_reads::{ChunkRead, ChunkReadError, retrieve_chunks_into};
+pub use chunk_reads::{ChunkRead, ChunkReadError, PreparedSlot, retrieve_chunks_into};
 
 #[cfg(feature = "async")]
 pub use offload::async_drive_offload;
@@ -2213,23 +2213,54 @@ where
     H: SyncBytesPartialDecoderTraits + ?Sized,
     F: FnOnce(TaskValue<'static>) -> Result<ControlFlow<R, Task<'a>>, CodecError>,
 {
+    drive_prepare_then_with_io_hint(prepare_task, input, options, resources, None, then)
+}
+
+/// [`drive_prepare_then`], seeded from and recording any measured storage request latency into
+/// `io_hint`.
+pub(crate) fn drive_prepare_then_with_io_hint<'a, R, H, F>(
+    prepare_task: Task<'static>,
+    input: &H,
+    options: &CodecOptions,
+    resources: &Resources,
+    io_hint: Option<&SyncIoHint>,
+    then: F,
+) -> Result<ControlFlow<R, TaskValue<'a>>, CodecIoError>
+where
+    H: SyncBytesPartialDecoderTraits + ?Sized,
+    F: FnOnce(TaskValue<'static>) -> Result<ControlFlow<R, Task<'a>>, CodecError>,
+{
     let hints = input.read_hints();
     let coalescing = effective_read_coalescing(resources, hints.coalescing);
     let mut state = DriveState::new(hints);
-    let prepared = drive_root_with_state(
-        prepare_task,
-        input,
-        options,
-        resources,
-        coalescing,
-        &mut state,
-    )?;
-    match then(prepared)? {
-        ControlFlow::Break(early) => Ok(ControlFlow::Break(early)),
-        ControlFlow::Continue(next_task) => Ok(ControlFlow::Continue(drive_root_with_state(
-            next_task, input, options, resources, coalescing, &mut state,
-        )?)),
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(io_hint) = io_hint {
+        state = io_hint.seed(state);
     }
+    let drive = || -> Result<ControlFlow<R, TaskValue<'a>>, CodecIoError> {
+        let prepared = drive_root_with_state(
+            prepare_task,
+            input,
+            options,
+            resources,
+            coalescing,
+            &mut state,
+        )?;
+        match then(prepared)? {
+            ControlFlow::Break(early) => Ok(ControlFlow::Break(early)),
+            ControlFlow::Continue(next_task) => Ok(ControlFlow::Continue(drive_root_with_state(
+                next_task, input, options, resources, coalescing, &mut state,
+            )?)),
+        }
+    };
+    let result = drive();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(io_hint) = io_hint {
+        io_hint.record_from(&state);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = io_hint;
+    result
 }
 
 /// Cached storage request latency hint shared across repeated sync drives of a prepared decoder.

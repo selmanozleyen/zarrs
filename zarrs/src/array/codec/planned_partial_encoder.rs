@@ -9,16 +9,16 @@ use crate::array::Resources;
 use zarrs_chunk_grid::{ChunkGrid, Indexer};
 use zarrs_codec::plan::{
     ByteSource, DecodeRequest, PartialEncodeRequest, PartialEncodeState, PartialWriteMode,
-    PlanIndexer, PrepareDecode, PreparedDecoder, TaskTarget, TaskValue,
+    PlanIndexer, PrepareDecode, TaskTarget, TaskValue,
 };
 use zarrs_codec::{
-    ArrayBytes, ArrayBytesTarget, ArrayToBytesCodecTraits, CodecError, CodecOptions,
+    ArrayBytes, ArrayBytesTarget, ArrayToBytesCodecTraits, CodecOptions,
 };
 use zarrs_data_type::DataType;
 use zarrs_metadata::ChunkShape;
 use zarrs_storage::StorageError;
 
-use super::planned_partial_decoder::{NoExternalHandle, expect_array_value};
+use super::planned_partial_decoder::{NoExternalHandle, expect_array_value, expect_prepared_value};
 #[cfg(feature = "async")]
 use super::{
     AsyncArrayPartialDecoderSubchunkingTraits, AsyncArrayPartialDecoderTraits,
@@ -28,16 +28,6 @@ use super::{
     CodecIoError, SyncArrayPartialDecoderSubchunkingTraits, SyncArrayPartialDecoderTraits,
     SyncArrayPartialEncoderTraits, SyncBytesPartialEncoderTraits, driver,
 };
-
-fn expect_prepared_value(value: TaskValue<'_>) -> Result<Arc<dyn PreparedDecoder>, CodecError> {
-    if let TaskValue::Prepared(prepared) = value {
-        Ok(prepared)
-    } else {
-        Err(CodecError::Other(format!(
-            "planned prepare_decode produced unexpected task value: {value:?}"
-        )))
-    }
-}
 
 /// Plan and drive a one-shot synchronous partial encode without allocating a partial encoder facade.
 pub(crate) fn plan_and_drive_partial_encode_sync<'a, H>(
