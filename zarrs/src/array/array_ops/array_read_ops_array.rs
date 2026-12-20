@@ -9,10 +9,12 @@ use inherent::inherent;
 use rayon::iter::ParallelIterator;
 use zarrs_codec::plan::{ByteSource, TaskValue, plan_retrieve_encoded_subchunk};
 #[cfg(feature = "async")]
+use zarrs_codec::ArrayToBytesCodecTraits;
+#[cfg(feature = "async")]
 use zarrs_codec::plan::{OwnedFixedTarget, OwnedOutput, PlanIndexer};
 use zarrs_codec::{
-    ArrayBytesTarget, ArrayToBytesCodecTraits, CodecError, CowBytes, EncodedSubchunk,
-    InvalidNumberOfElementsError, copy_fill_value_into,
+    ArrayBytesTarget, CodecError, CowBytes, EncodedSubchunk, InvalidNumberOfElementsError,
+    copy_fill_value_into,
 };
 use zarrs_storage::{Bytes, MaybeSend, MaybeSync, ReadHints, StorageError, StoreKey};
 
@@ -1757,14 +1759,11 @@ impl<TStorage: ?Sized> Array<TStorage> {
         read_hints: ReadHints,
         chunk_shape: &[NonZeroU64],
     ) -> bool {
-        let Some(min_bytes) = read_hints.ranged_read_min_bytes else {
-            return false;
-        };
-        if !self.codecs_bound().supports_ranged_whole_decode() {
-            return false;
-        }
-        zarrs_codec::plan::whole_chunk_hint(self.codecs_bound().as_ref(), chunk_shape).compute_bytes
-            >= min_bytes
+        crate::array::codec::planned_partial_decoder::should_ranged_whole_decode(
+            self.codecs_bound().as_ref(),
+            read_hints,
+            chunk_shape,
+        )
     }
 }
 

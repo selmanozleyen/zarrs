@@ -1,6 +1,8 @@
 //! Sans-I/O task drivers over synchronous and asynchronous byte handles.
 
 mod budget;
+#[cfg(not(target_arch = "wasm32"))]
+mod chunk_reads;
 mod coalesce;
 #[cfg(not(target_arch = "wasm32"))]
 mod io_pool;
@@ -11,6 +13,9 @@ pub(crate) use wasm_chunk_io::{ChunkIoProbe, ChunkIoSample, ChunkWork, drive_chu
 #[cfg(feature = "async")]
 mod offload;
 mod prefetch;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use chunk_reads::{ChunkRead, ChunkReadError, retrieve_chunks_into};
 
 #[cfg(feature = "async")]
 pub use offload::async_drive_offload;
@@ -2235,6 +2240,13 @@ pub(crate) struct SyncIoHint {
 }
 
 impl SyncIoHint {
+    /// The latency of the first storage request of a drive that recorded into this hint.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn measured_io_ns(&self) -> Option<u64> {
+        let ns = self.measured_io_ns.load(Ordering::Relaxed);
+        (ns > 0).then_some(ns)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn seed(&self, state: DriveState) -> DriveState {
         let ns = self.measured_io_ns.load(Ordering::Relaxed);

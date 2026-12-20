@@ -579,9 +579,24 @@ impl ChunkIoProbe {
         }
     }
 
+    /// Finish a sample that timed a chunk retrieval whose first storage request took `io_ns`, if
+    /// measured: the request's latency can show the store is slow as well as fast.
+    #[inline]
+    pub(crate) fn end_measured(&self, sample: ChunkIoSample, io_ns: Option<u64>) {
+        match (sample, io_ns) {
+            (ChunkIoSample(Some(_)), Some(io_ns)) => self.record_ns(io_ns, true),
+            _ => self.end_run(sample),
+        }
+    }
+
     #[cold]
     fn record(&self, start: std::time::Instant, may_be_slow: bool) {
         let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.record_ns(elapsed_ns, may_be_slow);
+    }
+
+    #[cold]
+    fn record_ns(&self, elapsed_ns: u64, may_be_slow: bool) {
         let state = if elapsed_ns < self.threshold_ns {
             PROBE_FAST
         } else if may_be_slow {
