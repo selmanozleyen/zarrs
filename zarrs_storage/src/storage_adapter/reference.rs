@@ -37,16 +37,21 @@ pub enum Reference {
 #[derive(Debug)]
 pub struct ReferenceStorageAdapter<TStorage: ?Sized> {
     storage: Arc<TStorage>,
-    references: HashMap<StoreKey, Reference>,
+    references: Arc<HashMap<StoreKey, Reference>>,
 }
 
 impl<TStorage: ?Sized> ReferenceStorageAdapter<TStorage> {
     /// Create a new reference storage adapter reading `references` through `storage`.
+    ///
+    /// Adapters over the same references can share them through an [`Arc`].
     #[must_use]
-    pub fn new(storage: Arc<TStorage>, references: HashMap<StoreKey, Reference>) -> Self {
+    pub fn new(
+        storage: Arc<TStorage>,
+        references: impl Into<Arc<HashMap<StoreKey, Reference>>>,
+    ) -> Self {
         Self {
             storage,
-            references,
+            references: references.into(),
         }
     }
 }
