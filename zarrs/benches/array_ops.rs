@@ -9,9 +9,10 @@
 //! - `sharded_write`: whole writes of 4 and 16 shards of 32 x 32 or 128 x 128 subchunks with `store_chunks` and `store_array_subset`, in unordered and C subchunk write order.
 //! - `partial_decoder`: creating a partial decoder of a chunk, and decoding regions with it.
 //! - `checksum_partial_read`: reading most of a shard of tiny subchunks behind an unvalidated `crc32c` checksum with a partial decoder.
-//! - `partial_decoder_indexer`: decoding generic (coordinate) indexers of a sharded chunk with a partial decoder, directly into a preallocated output.
+//! - `partial_decoder_indexer`: decoding generic indexers (coordinates and box lists) of a sharded chunk with a partial decoder, directly into a preallocated output.
 //! - `chunk_cache`: reading a region through each type of chunk cache, empty and filled.
 //! - `subchunk_cache`: reading regions of a sharded array through a decoded subchunk cache, empty and filled.
+//! - `async_partial_decoder_indexer`: the `partial_decoder_indexer` indexers into a `uint16` sharded chunk, decoded with an async partial decoder (`async` feature).
 //! - `async_chunk_cache`: reading a region through each type of async chunk cache, empty and filled (`async` feature).
 //! - `async_subchunk_cache`: reading regions of a sharded array through an async decoded subchunk cache, empty and filled (`async` feature).
 //! - `element_order`: reading and writing a multi-chunk array in C and F element order, with and without a `transpose` codec.
@@ -28,7 +29,7 @@ use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::codec::array_to_bytes::sharding::{ShardingCodecOptions, SubchunkWriteOrder};
 use zarrs::array::codec::{Crc32cCodec, ShardingCodecBuilder, ZstdCodec};
 use zarrs::array::{
-    ArrayBuilder, ArrayBytes, ArraySubset, DataType, FillValue, Resources, data_type,
+    ArrayBuilder, ArrayBytes, ArraySubset, DataType, FillValue, Indexer, Resources, data_type,
 };
 use zarrs::storage::SyncReadableWritableListableStorageTraits;
 use zarrs::storage::store::MemoryStore;
@@ -497,11 +498,42 @@ fn checksum_partial_read(c: &mut Criterion) {
     group.finish();
 }
 
-/// Generic (coordinate) indexers into one 512 x 512 sharded chunk of 32 x 32 subchunks, decoded with a reused partial decoder.
+/// The indexers of [`partial_decoder_indexer`], with the pseudorandom `points` of a 512 x 512 chunk.
+fn partial_decoder_indexers(points: Vec<Vec<u64>>) -> Vec<(&'static str, Box<dyn Indexer>)> {
+    let column_major = |rows: std::ops::Range<u64>, cols: std::ops::Range<u64>| -> Vec<Vec<u64>> {
+        cols.flat_map(|j| rows.clone().map(move |i| vec![i, j]))
+            .collect()
+    };
+    let points_as_boxes: Vec<ArraySubset> = points
+        .iter()
+        .map(|p| ArraySubset::new_with_ranges(&[p[0]..p[0] + 1, p[1]..p[1] + 1]))
+        .collect();
+    let row_boxes: Vec<ArraySubset> = (0..512)
+        .step_by(8)
+        .map(|i| ArraySubset::new_with_ranges(&[i..i + 1, 0..512]))
+        .collect();
+    let column_boxes: Vec<ArraySubset> = (0..512)
+        .step_by(8)
+        .map(|j| ArraySubset::new_with_ranges(&[0..512, j..j + 1]))
+        .collect();
+    vec![
+        ("points_4096", Box::new(points)),
+        ("one_subchunk", Box::new(column_major(160..192, 160..192))),
+        ("region_200x200", Box::new(column_major(100..300, 100..300))),
+        ("row_boxes", Box::new(row_boxes)),
+        ("column_boxes", Box::new(column_boxes)),
+        ("points_as_boxes", Box::new(points_as_boxes)),
+    ]
+}
+
+/// Generic indexers into one 512 x 512 sharded chunk of 32 x 32 subchunks, decoded with a reused partial decoder.
 ///
 /// - `points_4096`: 4096 pseudorandom elements, spread over every subchunk.
 /// - `one_subchunk`: every element of one subchunk, in column-major order.
 /// - `region_200x200`: every element of a region straddling 7 x 7 subchunks, in column-major order.
+/// - `row_boxes`: every 8th row, as a list of `[1, 512]` boxes.
+/// - `column_boxes`: every 8th column, as a list of `[512, 1]` boxes.
+/// - `points_as_boxes`: the elements of `points_4096`, as a list of one-element boxes.
 ///
 /// In `half_missing` chunks, the top half is null, so its subchunks are not stored.
 fn partial_decoder_indexer(c: &mut Criterion) {
@@ -518,15 +550,7 @@ fn partial_decoder_indexer(c: &mut Criterion) {
         state % 512
     };
     let points: Vec<Vec<u64>> = (0..4096).map(|_| vec![random(), random()]).collect();
-    let column_major = |rows: std::ops::Range<u64>, cols: std::ops::Range<u64>| -> Vec<Vec<u64>> {
-        cols.flat_map(|j| rows.clone().map(move |i| vec![i, j]))
-            .collect()
-    };
-    let indexers = [
-        ("points_4096", points),
-        ("one_subchunk", column_major(160..192, 160..192)),
-        ("region_200x200", column_major(100..300, 100..300)),
-    ];
+    let indexers = partial_decoder_indexers(points);
 
     let cases: [(&str, DataType, FillValue, usize, bool); 5] = [
         (
@@ -591,7 +615,7 @@ fn partial_decoder_indexer(c: &mut Criterion) {
             .unwrap();
 
         for (indexer_label, indexer) in &indexers {
-            let len = indexer.len();
+            let len = usize::try_from(indexer.len()).unwrap();
             let output_shape = [len as u64];
             let output_subset = ArraySubset::new_with_shape(output_shape);
             let mut output = vec![0u8; len * 2];
@@ -625,7 +649,7 @@ fn partial_decoder_indexer(c: &mut Criterion) {
                     }
                     decoder
                         .partial_decode_into(
-                            indexer,
+                            indexer.as_ref(),
                             &mut target,
                             &CodecOptions::default(),
                             &Resources::default(),
@@ -637,6 +661,51 @@ fn partial_decoder_indexer(c: &mut Criterion) {
     }
     group.finish();
 }
+
+/// The indexers of [`partial_decoder_indexer`] into a `uint16` sharded chunk, decoded with a reused async partial decoder.
+#[cfg(feature = "async")]
+fn async_partial_decoder_indexer(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut group = c.benchmark_group("async_partial_decoder_indexer");
+    let shape = [512u64, 512];
+    let data = compressible_u16(shape.iter().product::<u64>() as usize);
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % 512
+    };
+    let points: Vec<Vec<u64>> = (0..4096).map(|_| vec![random(), random()]).collect();
+    let array = ArrayBuilder::new(shape.to_vec(), shape.to_vec(), data_type::uint16(), 0u16)
+        .subchunk_shape(vec![32, 32])
+        .build(Arc::new(MemoryStore::new()), "/")
+        .unwrap();
+    rt.block_on(array.async_store_chunk(&[0, 0], data.as_slice(), &Resources::default()))
+        .unwrap();
+    let decoder = rt
+        .block_on(array.async_partial_decoder(&[0, 0], &Resources::default()))
+        .unwrap();
+    for (indexer_label, indexer) in &partial_decoder_indexers(points) {
+        group.throughput(Throughput::Elements(indexer.len()));
+        group.bench_function(BenchmarkId::new(*indexer_label, "uint16"), |b| {
+            b.to_async(&rt).iter(|| async {
+                decoder
+                    .partial_decode(
+                        indexer.as_ref(),
+                        &CodecOptions::default(),
+                        &Resources::default(),
+                    )
+                    .await
+                    .unwrap()
+            });
+        });
+    }
+    group.finish();
+}
+
+#[cfg(not(feature = "async"))]
+fn async_partial_decoder_indexer(_c: &mut Criterion) {}
 
 /// A 200 x 200 region straddling 2 x 2 128 x 128 `u16` chunks, read through each type of chunk cache.
 fn chunk_cache(c: &mut Criterion) {
@@ -1016,6 +1085,7 @@ criterion_group!(
     partial_decoder,
     checksum_partial_read,
     partial_decoder_indexer,
+    async_partial_decoder_indexer,
     chunk_cache,
     subchunk_cache,
     async_chunk_cache,

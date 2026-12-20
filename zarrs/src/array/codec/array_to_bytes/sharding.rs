@@ -100,10 +100,11 @@ use zarrs_codec::{ArrayBytesMask, ComputeResources, CowBytes};
 use crate::array::array_bytes_internal::split_optional;
 use crate::array::chunk_grid::RegularBoundedChunkGrid;
 use crate::array::concurrency::{split_compute_resources, split_resources};
+use crate::array::iterators::ContiguousLinearisedIndices;
 use crate::array::{
-    ArrayBytes, ArrayIndices, BytesRepresentation, ChunkGrid, ChunkShape, CodecChain,
-    CodecChainBound, DataType, FillValue, Indexer, IndexerError, RecommendedConcurrency,
-    ravel_indices,
+    ArrayBytes, ArrayBytesTarget, ArrayIndices, ArrayShape, ArraySubset, ArraySubsetTraits,
+    BytesRepresentation, ChunkGrid, ChunkShape, CodecChain, CodecChainBound, DataType, FillValue,
+    Indexer, IndexerError, RecommendedConcurrency, ravel_indices,
 };
 pub use sharding_codec::{ShardingCodec, ShardingCodecBound};
 pub use sharding_codec_builder::ShardingCodecBuilder;
@@ -566,6 +567,225 @@ fn group_indices_by_subchunk(
         return Err(InvalidNumberOfElementsError::new(num_elements, indexer.len()).into());
     }
     Ok(groups)
+}
+
+/// A box of a box list indexer, with the position of its elements in the output.
+struct BoxOutput {
+    /// The shape of the box.
+    shape: ArrayShape,
+    /// The position of the first element of the box in the output.
+    offset: u64,
+}
+
+/// A piece of a box that lies in one subchunk.
+struct BoxPiece {
+    /// The index of the box in the box list.
+    box_index: usize,
+    /// The piece, relative to the start of its box.
+    in_box: ArraySubset,
+}
+
+/// The pieces of a box list in one subchunk, in box order.
+struct SubchunkBoxes {
+    /// The index of the subchunk in the shard index.
+    subchunk_index: usize,
+    /// The shape of the subchunk, clipped to the shard shape.
+    subchunk_shape: ChunkShape,
+    /// Each piece relative to the start of the subchunk, in the order of `pieces`.
+    ///
+    /// This is the indexer passed to the partial decoder of the subchunk.
+    local: Vec<ArraySubset>,
+    pieces: Vec<BoxPiece>,
+}
+
+impl SubchunkBoxes {
+    /// The number of elements of the pieces.
+    fn num_elements(&self) -> u64 {
+        self.local.iter().map(ArraySubset::num_elements).sum()
+    }
+
+    /// The indexer of the pieces within the subchunk, for its partial decoder.
+    ///
+    /// A single piece is passed as an array subset, so that a nested sharding codec takes its array subset path.
+    fn indexer(&self) -> &dyn Indexer {
+        if let [piece] = self.local.as_slice() {
+            piece
+        } else {
+            &self.local
+        }
+    }
+
+    /// Returns true if the subchunk has one piece, which covers all of it.
+    ///
+    /// Such a subchunk is decoded whole, without a partial decoder.
+    fn covered(&self) -> bool {
+        if let [piece] = self.local.as_slice() {
+            std::iter::zip(piece.shape().iter(), &self.subchunk_shape)
+                .all(|(&size, subchunk_size)| size == subchunk_size.get())
+        } else {
+            false
+        }
+    }
+
+    /// Return a target of each piece, in the order of `pieces`, from the targets of the boxes.
+    ///
+    /// # Safety
+    /// No other target of these pieces may be live, e.g. these targets must be dropped before this is called again.
+    unsafe fn piece_targets<'a>(
+        &self,
+        box_targets: &[ArrayBytesTarget<'a>],
+    ) -> Result<Vec<ArrayBytesTarget<'a>>, CodecError> {
+        self.pieces
+            .iter()
+            // SAFETY: the pieces of a box are in distinct subchunks, so disjoint, and box targets are disjoint
+            .map(|piece| unsafe { box_targets[piece.box_index].subdivide(piece.in_box.clone()) })
+            .collect()
+    }
+
+    /// Copy `decoded`, the elements of the pieces in order, into `piece_targets`.
+    fn decode_into(
+        &self,
+        data_type: &DataType,
+        decoded: &ArrayBytes,
+        piece_targets: &mut [ArrayBytesTarget<'_>],
+    ) -> Result<(), CodecError> {
+        let num_elements = self.num_elements();
+        decoded.validate(num_elements, data_type)?;
+        let mut start = 0;
+        for target in piece_targets {
+            let end = start + target.num_elements();
+            let run = ContiguousLinearisedIndices::new(&[start..end], &[num_elements])?;
+            decoded.extract_runs_into(&run, target)?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Return the position in the output of each element of the pieces, in order.
+    fn positions(&self, boxes: &[BoxOutput]) -> Result<Vec<usize>, CodecError> {
+        let mut positions = Vec::with_capacity(usize::try_from(self.num_elements()).unwrap());
+        for piece in &self.pieces {
+            let box_output = &boxes[piece.box_index];
+            let offset = usize::try_from(box_output.offset).unwrap();
+            for (start, len) in piece
+                .in_box
+                .contiguous_linearised_indices(&box_output.shape)?
+            {
+                let start = offset + usize::try_from(start).unwrap();
+                positions.extend(start..start + usize::try_from(len).unwrap());
+            }
+        }
+        Ok(positions)
+    }
+}
+
+/// A box list indexer of a shard, grouped by subchunk.
+struct BoxGroups {
+    boxes: Vec<BoxOutput>,
+    /// The subchunks that the boxes intersect, ordered by their index in the shard index.
+    groups: Vec<SubchunkBoxes>,
+}
+
+impl BoxGroups {
+    /// Group a box list indexer (see [`Indexer::as_array_subsets`]) of `len` elements by subchunk.
+    ///
+    /// Each box is validated against the shard shape, as the boxes of a custom indexer are not trusted.
+    /// Returns an error if a box is out of bounds of the shard, or the boxes do not have `len` elements.
+    fn new(
+        subchunk_grid: &RegularBoundedChunkGrid,
+        boxes: &[&dyn ArraySubsetTraits],
+        len: u64,
+    ) -> Result<Self, CodecError> {
+        let out_of_bounds = || CodecError::Other("indexer box out of bounds of shard".to_string());
+        let shard_shape = subchunk_grid.array_shape();
+        let mut groups: BTreeMap<u64, SubchunkBoxes> = BTreeMap::new();
+        let mut outputs = Vec::with_capacity(boxes.len());
+        let mut offset = 0u64;
+        for (box_index, &subset) in boxes.iter().enumerate() {
+            subset.validate(shard_shape)?;
+            let num_elements = subset.num_elements();
+            let start = subset.start();
+            outputs.push(BoxOutput {
+                shape: subset.shape().into_owned(),
+                offset,
+            });
+            offset = offset
+                .checked_add(num_elements)
+                .ok_or(IndexerError::LengthOverflow)?;
+            if num_elements == 0 {
+                continue;
+            }
+            let chunks = subchunk_grid
+                .chunks_in_array_subset(subset)?
+                .ok_or_else(out_of_bounds)?;
+            for chunk_indices in &chunks.indices() {
+                let chunk_subset = subchunk_grid
+                    .subset(&chunk_indices)?
+                    .ok_or_else(out_of_bounds)?;
+                let overlap = subset.overlap(&chunk_subset)?;
+                let subchunk_index = ravel_indices(&chunk_indices, subchunk_grid.grid_shape())
+                    .ok_or_else(out_of_bounds)?;
+                let group = match groups.entry(subchunk_index) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(SubchunkBoxes {
+                        subchunk_index: usize::try_from(subchunk_index).unwrap(),
+                        subchunk_shape: chunk_subset.chunk_shape().ok_or_else(out_of_bounds)?,
+                        local: Vec::new(),
+                        pieces: Vec::new(),
+                    }),
+                };
+                group.local.push(overlap.relative_to(chunk_subset.start())?);
+                group.pieces.push(BoxPiece {
+                    box_index,
+                    in_box: overlap.relative_to(&start)?,
+                });
+            }
+        }
+        if offset != len {
+            return Err(InvalidNumberOfElementsError::new(offset, len).into());
+        }
+        Ok(Self {
+            boxes: outputs,
+            groups: groups.into_values().collect(),
+        })
+    }
+
+    /// Return a target of each box with the shape of the box, from `output_target` with the shape `[len]`.
+    ///
+    /// Returns an error if `output_target` does not have the shape `[len]`.
+    fn box_targets<'a>(
+        &self,
+        output_target: &'a mut ArrayBytesTarget<'_>,
+    ) -> Result<Vec<ArrayBytesTarget<'a>>, CodecError> {
+        let len = self
+            .boxes
+            .last()
+            .map_or(0, |b| b.offset + b.shape.iter().product::<u64>());
+        if output_target.shape() != [len] {
+            return Err(CodecError::Other(format!(
+                "a box list target must have the shape [{len}], got {:?}",
+                output_target.shape()
+            )));
+        }
+        let output_target = output_target.reborrow();
+        self.boxes
+            .iter()
+            .map(|box_output| {
+                let box_len = box_output.shape.iter().product::<u64>();
+                let segment =
+                    ArraySubset::new_with_ranges(&[box_output.offset..box_output.offset + box_len]);
+                // SAFETY: the output segments of the boxes are disjoint, and borrow `output_target` mutably
+                let mut target = unsafe { output_target.subdivide(segment) }?;
+                if target.reshape_in_place(&box_output.shape) {
+                    Ok(target)
+                } else {
+                    Err(CodecError::Other(
+                        "cannot reshape an output segment to its box".to_string(),
+                    ))
+                }
+            })
+            .collect()
+    }
 }
 
 /// Restore indexer order after independently decoding each subchunk's selected elements.

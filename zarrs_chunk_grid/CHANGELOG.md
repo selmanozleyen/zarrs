@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `unravel_index`, which returns `None` for a shape with a zero-sized dimension
 - Add `ArraySubsetTraits::is_whole`, which returns true if a subset is all of an array of a shape
 - Add `Indexer::covers_array`, which returns true if an indexer references every element of an array of a shape exactly once in C order
+- Add `Indexer::as_array_subsets`, which returns a list of array subsets (e.g. `Vec<ArraySubset>`) as its subsets, so that callers can process it box by box
 - Implement `Indexer` for lists of `Vec<u64>` (e.g. `vec![vec![0, 1], vec![2, 3]]`) as well as of `ArrayIndices`
 - Add `ContiguousLinearisedIndices::new_strided` for the contiguous runs of a strided grid of elements (e.g. a transposed or column-major layout), returning `StridedIndicesError` on element-count or index overflow
 - Implement `Clone` for `ContiguousIndices[Into]Iterator`, `LinearisedIndices[Into]Iterator` and `ContiguousLinearisedIndices[Into]Iterator`
