@@ -834,7 +834,6 @@ async fn partial_decode_boxes<T: AsyncBytesPartialDecoderTraits + ?Sized + 'stat
 }
 
 /// Decode the pieces of a subchunk of a box list, in order, or return [`None`] if the subchunk is missing.
-#[expect(clippy::too_many_arguments)]
 async fn decode_subchunk_boxes<T: AsyncBytesPartialDecoderTraits + ?Sized + 'static>(
     input_handle: &Arc<T>,
     inner_codecs: &Arc<CodecChainBound>,
