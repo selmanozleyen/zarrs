@@ -622,6 +622,311 @@ async fn async_sharding_indexer_batches() {
     }
 }
 
+/// Box lists over the 4 x 4 shard of 2 x 2 subchunks of [`fixture`], whose first subchunk is missing, with the sorted batch sizes of the partial decoders of the stored subchunks.
+///
+/// A nested shard has subchunks of one element, decoded whole unless boxes overlap on them.
+fn box_selections(nested: bool) -> Vec<(Vec<ArraySubset>, Vec<u64>)> {
+    let boxes = |ranges: &[[Range<u64>; 2]]| -> Vec<ArraySubset> {
+        ranges
+            .iter()
+            .map(|r| ArraySubset::new_with_ranges(r))
+            .collect()
+    };
+    let sizes = |flat: Vec<u64>, nested_sizes: Vec<u64>| if nested { nested_sizes } else { flat };
+    vec![
+        // One box spanning every subchunk
+        (boxes(&[[0..4, 1..3]]), sizes(vec![2, 2, 2], vec![])),
+        // Overlapping, duplicate and empty boxes, and a box covering a subchunk with other pieces
+        (
+            boxes(&[
+                [1..3, 1..4],
+                [3..4, 0..4],
+                [2..4, 2..4],
+                [0..0, 0..4],
+                [1..3, 1..4],
+            ]),
+            // Nested: one partial decoder per element subchunk with two or three pieces
+            sizes(vec![4, 4, 10], vec![2, 2, 2, 2, 2, 3, 3]),
+        ),
+        // Subchunks covered by a single piece are decoded whole
+        (boxes(&[[2..4, 2..4], [0..2, 0..2]]), vec![]),
+        (vec![], vec![]),
+    ]
+}
+
+/// The element indices of a box list.
+fn box_indices(boxes: &Vec<ArraySubset>) -> Vec<Vec<u64>> {
+    boxes
+        .iter_indices()
+        .map(|indices| indices.to_vec())
+        .collect()
+}
+
+/// A box list whose subsets do not match its declared length or the shard.
+struct BadBoxes {
+    boxes: Vec<ArraySubset>,
+    len: u64,
+}
+
+impl Indexer for BadBoxes {
+    fn dimensionality(&self) -> usize {
+        2
+    }
+
+    fn output_shape(&self) -> Vec<u64> {
+        vec![self.len]
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn validate(&self, _array_shape: &[u64]) -> Result<(), IndexerError> {
+        Ok(())
+    }
+
+    fn iter_indices(&self) -> Box<dyn IndexerIterator<Item = ArrayIndices>> {
+        self.boxes.iter_indices()
+    }
+
+    fn iter_linearised_indices(
+        &self,
+        _array_shape: &[u64],
+    ) -> Result<Box<dyn IndexerIterator<Item = u64>>, IndexerError> {
+        Ok(Box::new(std::iter::empty()))
+    }
+
+    fn iter_contiguous_linearised_indices(
+        &self,
+        _array_shape: &[u64],
+    ) -> Result<Box<dyn IndexerIterator<Item = (u64, u64)>>, IndexerError> {
+        Ok(Box::new(std::iter::empty()))
+    }
+
+    fn as_array_subsets(&self) -> Option<Vec<&dyn ArraySubsetTraits>> {
+        self.boxes.as_array_subsets()
+    }
+}
+
+/// Box lists whose boxes are out of bounds of the shard, or do not have the length of the indexer.
+fn bad_boxes() -> Vec<BadBoxes> {
+    vec![
+        BadBoxes {
+            boxes: vec![ArraySubset::new_with_ranges(&[3..5, 0..1])],
+            len: 2,
+        },
+        BadBoxes {
+            boxes: vec![ArraySubset::new_with_ranges(&[0..1])],
+            len: 1,
+        },
+        BadBoxes {
+            boxes: vec![ArraySubset::new_with_ranges(&[2..4, 2..4])],
+            len: 3,
+        },
+        BadBoxes {
+            boxes: vec![ArraySubset::new_with_ranges(&[2..4, 2..4])],
+            len: 5,
+        },
+    ]
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sharding_box_list_batches() {
+    let shape = vec![NonZeroU64::new(4).unwrap(); 2];
+    for (variable, nested, location, concurrency, absent) in cases() {
+        let fixture = fixture(variable, nested, location);
+        let Fixture {
+            codec,
+            bytes,
+            counts,
+        } = &fixture;
+        let options = CodecOptions::default();
+        let resources = Resources::default().with_compute_target(concurrency);
+        let input: Arc<dyn SyncBytesPartialDecoderTraits> = if absent {
+            Arc::new((
+                zarrs_storage::store::MemoryStore::new(),
+                zarrs_storage::StoreKey::new("absent").unwrap(),
+            ))
+        } else {
+            Arc::new(
+                codec
+                    .encode(bytes.clone(), &shape, &options, resources.compute())
+                    .unwrap()
+                    .into_vec(),
+            )
+        };
+        let decoder = crate::array::codec::test_helpers::bound_a2b_partial_decoder(
+            codec.clone(),
+            input,
+            &shape,
+            &options,
+            &resources,
+        )
+        .unwrap();
+        for (boxes, sizes) in box_selections(nested) {
+            let sizes = if absent { vec![] } else { sizes };
+            let expected = expected(&fixture, &box_indices(&boxes), absent);
+            counts.reset();
+            assert_eq!(
+                decoder
+                    .partial_decode(&boxes, &options, &resources)
+                    .unwrap(),
+                expected
+            );
+            counts.check(&sizes);
+            for strided in [false, true].into_iter().filter(|_| !variable) {
+                counts.reset();
+                let (mut output, output_shape, subset) =
+                    output_case(usize::try_from(Indexer::len(&boxes)).unwrap(), strided);
+                decoder
+                    .partial_decode_into(
+                        &boxes,
+                        &mut ArrayBytesTarget::Fixed(fixed_view(
+                            &mut output,
+                            &output_shape,
+                            subset,
+                        )),
+                        &options,
+                        &resources,
+                    )
+                    .unwrap();
+                assert_eq!(output, expected_output(&expected, strided));
+                counts.check(&sizes);
+            }
+        }
+        // Mismatched targets are rejected before any subchunk is decoded
+        if !variable {
+            counts.reset();
+            let boxes = &vec![ArraySubset::new_with_ranges(&[2..4, 1..3])];
+            assert_mismatched_targets_rejected!(4, |target| decoder.partial_decode_into(
+                boxes,
+                &mut target,
+                &options,
+                &resources
+            ));
+            counts.check(&[]);
+        }
+        // Bad custom box lists are rejected without panicking or decoding a subchunk
+        counts.reset();
+        for boxes in bad_boxes() {
+            assert!(
+                decoder
+                    .partial_decode(&boxes, &options, &resources)
+                    .is_err()
+            );
+            if !variable {
+                let len = usize::try_from(boxes.len).unwrap();
+                let (mut output, output_shape, subset) = output_case(len, false);
+                assert!(
+                    decoder
+                        .partial_decode_into(
+                            &boxes,
+                            &mut ArrayBytesTarget::Fixed(fixed_view(
+                                &mut output,
+                                &output_shape,
+                                subset,
+                            )),
+                            &options,
+                            &resources,
+                        )
+                        .is_err()
+                );
+            }
+        }
+        counts.check(&[]);
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_sharding_box_list_batches() {
+    let shape = vec![NonZeroU64::new(4).unwrap(); 2];
+    for (variable, nested, location, concurrency, absent) in cases() {
+        let fixture = fixture(variable, nested, location);
+        let Fixture {
+            codec,
+            bytes,
+            counts,
+        } = &fixture;
+        let options = CodecOptions::default();
+        let resources = Resources::default().with_compute_target(concurrency);
+        let input: Arc<dyn AsyncBytesPartialDecoderTraits> = if absent {
+            Arc::new((
+                zarrs_storage::store::MemoryStore::new(),
+                zarrs_storage::StoreKey::new("absent").unwrap(),
+            ))
+        } else {
+            Arc::new(
+                codec
+                    .encode(bytes.clone(), &shape, &options, resources.compute())
+                    .unwrap()
+                    .into_vec(),
+            )
+        };
+        let decoder = crate::array::codec::test_helpers::bound_a2b_async_partial_decoder(
+            codec.clone(),
+            input,
+            &shape,
+            &options,
+            &resources,
+        )
+        .await
+        .unwrap();
+        for (boxes, sizes) in box_selections(nested) {
+            let sizes = if absent { vec![] } else { sizes };
+            let expected = expected(&fixture, &box_indices(&boxes), absent);
+            counts.reset();
+            assert_eq!(
+                decoder
+                    .partial_decode(&boxes, &options, &resources)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            counts.check(&sizes);
+            for strided in [false, true].into_iter().filter(|_| !variable) {
+                counts.reset();
+                let (mut output, output_shape, subset) =
+                    output_case(usize::try_from(Indexer::len(&boxes)).unwrap(), strided);
+                decoder
+                    .partial_decode_into(
+                        &boxes,
+                        &mut ArrayBytesTarget::Fixed(fixed_view(
+                            &mut output,
+                            &output_shape,
+                            subset,
+                        )),
+                        &options,
+                        &resources,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(output, expected_output(&expected, strided));
+                counts.check(&sizes);
+            }
+        }
+        if !variable {
+            counts.reset();
+            let boxes = &vec![ArraySubset::new_with_ranges(&[2..4, 1..3])];
+            assert_mismatched_targets_rejected!(4, |target| decoder
+                .partial_decode_into(boxes, &mut target, &options, &resources)
+                .await);
+            counts.check(&[]);
+        }
+        counts.reset();
+        for boxes in bad_boxes() {
+            assert!(
+                decoder
+                    .partial_decode(&boxes, &options, &resources)
+                    .await
+                    .is_err()
+            );
+        }
+        counts.check(&[]);
+    }
+}
+
 #[test]
 fn group_indices_by_subchunk_rejects_invalid_custom_indexer_without_panicking() {
     struct BadIndexer {
