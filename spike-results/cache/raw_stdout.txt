@@ -1,0 +1,7 @@
+1000 shards x 64 subchunks; size_held per shard decoder 1024 B (+256 B struct estimate); unbounded total 1250.0 KiB
+7 reps, A/B order rotated per rep; ns per lookup, median [min, max]
+arm              cold (build every shard)        warm (random lookups)
+hashmap            2727 [  2554,   2852]       73.0 [  69.8,   77.0]
+locator            2687 [  2546,   2837]      201.4 [ 199.8,  227.0]
+locator_small       2705 [  2575,   3051]     1775.7 [1722.4, 1819.7]
+zarrs_pd           2636 [  2512,   2760]       53.3 [  43.1,   73.2]

@@ -1,0 +1,22 @@
+date: 2026-12-20T10:31:07Z
+commit: 3aefeec292d9503049fc14e933f51d375504e342 (spike/2026-12-20-cache)
+host: Claude Code cloud container (Firecracker VM), 6.18.44-fc-v3140
+nproc: 4
+Model name:                              Intel(R) Xeon(R) Processor @ 2.30GHz
+Thread(s) per core:                      1
+Core(s) per socket:                      4
+Socket(s):                               1
+Hypervisor vendor:                       KVM
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       374Mi        15Gi        16Mi       197Mi        15Gi
+Swap:             0B          0B          0B
+TMPDIR=/root/tmpdir
+Filesystem     Type 1K-blocks    Used Available Use% Mounted on
+/dev/vda       ext4 264212084 9776152  62304436  14% /
+rustc 1.97.0 (2d8144b78 2026-07-07)
+cargo 1.97.0 (c980f4866 2026-06-30)
+build: CARGO_TARGET_DIR=$PWD/target cargo build --release -p zarrs --example spike_shard_index_cache
+run: LOOKUPS=200000 REPS=7 ./target/release/examples/spike_shard_index_cache
+load before first (aborted: /usr/bin/time missing, binary never ran) attempt: 0.16 0.50 0.26 1/153 3753
+load before the timed run: 0.13 0.49 0.26 3/153 3799
+wall clock of timed run: 0m3.222s

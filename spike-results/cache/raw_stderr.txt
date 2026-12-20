@@ -1,0 +1,30 @@
+answers agree across arms; timing
+rep 0 hashmap
+rep 0 locator
+rep 0 locator_small
+rep 0 zarrs_pd
+rep 1 locator
+rep 1 locator_small
+rep 1 zarrs_pd
+rep 1 hashmap
+rep 2 locator_small
+rep 2 zarrs_pd
+rep 2 hashmap
+rep 2 locator
+rep 3 zarrs_pd
+rep 3 hashmap
+rep 3 locator
+rep 3 locator_small
+rep 4 hashmap
+rep 4 locator
+rep 4 locator_small
+rep 4 zarrs_pd
+rep 5 locator
+rep 5 locator_small
+rep 5 zarrs_pd
+rep 5 hashmap
+rep 6 locator_small
+rep 6 zarrs_pd
+rep 6 hashmap
+rep 6 locator
+exit=0
