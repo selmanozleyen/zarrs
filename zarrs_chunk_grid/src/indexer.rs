@@ -47,6 +47,20 @@ impl IndexerError {
     }
 }
 
+/// Return the array subsets of a collection of `indexers`, or [`None`] if any of them is not a list of array subsets.
+fn collection_array_subsets<T: Indexer>(indexers: &[T]) -> Option<Vec<&dyn ArraySubsetTraits>> {
+    let mut subsets = Vec::with_capacity(indexers.len());
+    for indexer in indexers {
+        // The common case, a list of subsets, without a `Vec` per subset
+        if let Some(subset) = indexer.as_array_subset() {
+            subsets.push(subset);
+        } else {
+            subsets.extend(indexer.as_array_subsets()?);
+        }
+    }
+    Some(subsets)
+}
+
 /// Validate an array subset shaped indexer against an array with `array_shape`.
 ///
 /// # Errors
@@ -167,6 +181,19 @@ pub trait Indexer: MaybeSend + MaybeSync {
         None
     }
 
+    /// Return the indexer as a list of [`ArraySubsetTraits`].
+    ///
+    /// The elements of the subsets, concatenated in list order and each in C order, are exactly the elements of [`Indexer::iter_indices`], in the same order.
+    /// A list of array subsets (e.g. `Vec<ArraySubset>`) returns its subsets, so callers can process an indexer box by box rather than element by element.
+    ///
+    /// The default implementation returns the subset of [`Indexer::as_array_subset`], and is otherwise [`None`].
+    /// [`None`] is always correct: callers then fall back to the elements of the indexer.
+    /// The subsets are not validated: callers must validate each subset before relying on it being in bounds.
+    #[must_use]
+    fn as_array_subsets(&self) -> Option<Vec<&dyn ArraySubsetTraits>> {
+        self.as_array_subset().map(|subset| vec![subset])
+    }
+
     /// Returns true if the indexer references every element of an array with `array_shape` exactly once, in C order.
     ///
     /// The indexer is then equivalent to the whole array, so callers may use bytes for the indexer as the bytes of the whole array.
@@ -220,6 +247,10 @@ impl<T: Indexer> Indexer for &T {
         (**self).as_array_subset()
     }
 
+    fn as_array_subsets(&self) -> Option<Vec<&dyn ArraySubsetTraits>> {
+        (**self).as_array_subsets()
+    }
+
     fn covers_array(&self, array_shape: &[u64]) -> bool {
         (**self).covers_array(array_shape)
     }
@@ -242,6 +273,10 @@ impl<T: Indexer> Indexer for &[T] {
     fn output_shape(&self) -> Vec<u64> {
         // flatten a slice of array subsets on output
         vec![self.len()]
+    }
+
+    fn as_array_subsets(&self) -> Option<Vec<&dyn ArraySubsetTraits>> {
+        collection_array_subsets(self)
     }
 
     fn iter_indices(&self) -> Box<dyn IndexerIterator<Item = ArrayIndices>> {
@@ -305,6 +340,10 @@ impl<T: Indexer> Indexer for Vec<T> {
         self.as_slice().output_shape()
     }
 
+    fn as_array_subsets(&self) -> Option<Vec<&dyn ArraySubsetTraits>> {
+        collection_array_subsets(self)
+    }
+
     fn iter_indices(&self) -> Box<dyn IndexerIterator<Item = ArrayIndices>> {
         self.as_slice().iter_indices()
     }
@@ -344,6 +383,10 @@ impl<T: Indexer, const N: usize> Indexer for [T; N] {
 
     fn output_shape(&self) -> Vec<u64> {
         self.as_slice().output_shape()
+    }
+
+    fn as_array_subsets(&self) -> Option<Vec<&dyn ArraySubsetTraits>> {
+        collection_array_subsets(self)
     }
 
     fn iter_indices(&self) -> Box<dyn IndexerIterator<Item = ArrayIndices>> {
@@ -888,5 +931,56 @@ mod tests {
         assert_validate_matches_linearised(&[4..4, 0..2]);
         assert_validate_matches_linearised(&subsets);
         assert_validate_matches_linearised(&subsets.as_slice());
+    }
+
+    /// Assert that the subsets of `indexer`, if any, yield its elements in order, and return how many there are.
+    fn array_subsets_len(indexer: &dyn Indexer) -> Option<usize> {
+        let subsets = indexer.as_array_subsets()?;
+        let indices: Vec<ArrayIndices> = subsets
+            .iter()
+            .flat_map(|subset| subset.iter_indices())
+            .collect();
+        assert_eq!(indices, indexer.iter_indices().collect::<Vec<_>>());
+        Some(subsets.len())
+    }
+
+    #[test]
+    fn as_array_subsets() {
+        let subset = ArraySubset::new_with_ranges(&[0..2, 1..3]);
+        let subsets = vec![
+            ArraySubset::new_with_ranges(&[3..4, 0..4]),
+            ArraySubset::new_empty(2),
+            ArraySubset::new_with_ranges(&[0..2, 1..3]),
+            ArraySubset::new_with_ranges(&[0..1, 1..2]),
+        ];
+        assert_eq!(array_subsets_len(&subset), Some(1));
+        assert_eq!(array_subsets_len(&&subset), Some(1));
+        assert_eq!(array_subsets_len(&[0..2, 1..3]), Some(1));
+        assert_eq!(array_subsets_len(&vec![0..2, 1..3]), Some(1));
+        assert_eq!(array_subsets_len(&subsets), Some(4));
+        assert_eq!(array_subsets_len(&&subsets), Some(4));
+        assert_eq!(array_subsets_len(&subsets.as_slice()), Some(4));
+        assert_eq!(
+            array_subsets_len(&subsets.iter().collect::<Vec<_>>()),
+            Some(4)
+        );
+        assert_eq!(
+            array_subsets_len(&[subset.clone(), subset.clone()]),
+            Some(2)
+        );
+        assert_eq!(
+            array_subsets_len(&vec![subsets.clone(), vec![], vec![subset.clone()]]),
+            Some(5)
+        );
+        assert_eq!(array_subsets_len(&Vec::<ArraySubset>::new()), Some(0));
+
+        // Lists of element indices are not lists of array subsets
+        let indices: Vec<ArrayIndices> = vec![
+            ArrayIndices::from(&[0u64, 1][..]),
+            ArrayIndices::from(&[1u64, 2][..]),
+        ];
+        assert_eq!(array_subsets_len(&indices), None);
+        assert_eq!(array_subsets_len(&[vec![0, 1]]), None);
+        assert_eq!(array_subsets_len(&vec![vec![vec![0u64, 1]]]), None);
     }
 }
