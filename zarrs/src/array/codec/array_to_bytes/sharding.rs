@@ -62,6 +62,7 @@
 //! # serde_json::from_str::<ShardingCodecConfigurationV1>(JSON).unwrap();
 //! ```
 
+mod box_groups;
 #[cfg(test)]
 mod indexer_tests;
 mod sharding_codec;

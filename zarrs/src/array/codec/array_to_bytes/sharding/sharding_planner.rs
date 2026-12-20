@@ -8,9 +8,9 @@ use smallvec::SmallVec;
 use zarrs_chunk_grid::{ChunkGridTraits, Indexer};
 use zarrs_codec::plan::{
     ByteSource, ChildStep, Children, ComputeCtx, DecodeRequest, IndexedTasks, Join, Outcome,
-    PlanIndexer, PrepareDecode, PreparedDecoder, ReadIntent, Reads, StepHint, SubchunkLocation,
-    SubdividedTarget, Task, TaskTarget, TaskValue, decode_whole, place_decoded, place_fill_value,
-    whole_chunk_hint,
+    OwnedOutput, PlanIndexer, PrepareDecode, PreparedDecoder, ReadIntent, Reads, StepHint,
+    SubchunkLocation, SubdividedTarget, Task, TaskTarget, TaskValue, decode_whole, place_decoded,
+    place_fill_value, whole_chunk_hint,
 };
 use zarrs_codec::{
     ArrayBytes, ArrayBytesTarget, ArrayCodecTraits, ArrayToBytesCodecTraits, BytesDecodeInput,
@@ -20,11 +20,11 @@ use zarrs_codec::{
 };
 use zarrs_storage::byte_range::ByteRange;
 
+use super::box_groups::BoxGroups;
 use super::{
-    ShardingCodecBound, ShardingIndexLocation, SubchunkIndices, compute_index_encoded_size,
-    decode_shard_index, group_indices_by_subchunk, merge_indexer_subchunks,
-    nested_local_subchunk_grids, shard_index_out_of_bounds, subchunk_grid,
-    validate_subchunk_encoded_size,
+    ShardingCodecBound, ShardingIndexLocation, compute_index_encoded_size, decode_shard_index,
+    group_indices_by_subchunk, merge_indexer_subchunks, nested_local_subchunk_grids,
+    shard_index_out_of_bounds, subchunk_grid, validate_subchunk_encoded_size,
 };
 use crate::array::array_bytes_internal::{merge_chunks, optional_innermost};
 use crate::array::chunk_grid::RegularBoundedChunkGrid;
@@ -622,7 +622,8 @@ struct ShardingIndexerTasks<'a> {
     source: ByteSource<'a>,
     shard_index: ShardIndex,
     index_encoded_size: u64,
-    groups: Vec<(usize, Arc<SubchunkIndices>)>,
+    /// The shard index position, shape and indexer of each subchunk's decode.
+    groups: Vec<(usize, ChunkShape, Arc<dyn Indexer>)>,
     inner_concurrency: RecommendedConcurrency,
     options: CodecOptions,
 }
@@ -637,7 +638,7 @@ impl<'a> IndexedTasks<'a> for ShardingIndexerTasks<'a> {
     }
 
     fn step(&self, index: usize) -> Result<ChildStep<'a>, CodecError> {
-        let Some(&(shard_index_idx, ref group)) = self.groups.get(index) else {
+        let Some(&(shard_index_idx, ref subchunk_shape, _)) = self.groups.get(index) else {
             return Err(CodecError::Other(format!(
                 "indexer group index {index} out of bounds for length {}",
                 self.groups.len()
@@ -648,7 +649,7 @@ impl<'a> IndexedTasks<'a> for ShardingIndexerTasks<'a> {
         else {
             return Ok(ChildStep::Skip);
         };
-        validate_subchunk_encoded_size(&self.codec.inner_codecs, &group.subchunk_shape, size)?;
+        validate_subchunk_encoded_size(&self.codec.inner_codecs, subchunk_shape, size)?;
         Ok(ChildStep::Compute {
             hint: StepHint::default(),
         })
@@ -660,34 +661,43 @@ impl<'a> IndexedTasks<'a> for ShardingIndexerTasks<'a> {
         _reads: Reads<'a>,
         _ctx: &ComputeCtx,
     ) -> Result<Outcome<'a>, CodecError> {
-        let Some(&(shard_index_idx, ref group)) = self.groups.get(index) else {
+        let Some(&(shard_index_idx, ref subchunk_shape, ref indexer)) = self.groups.get(index)
+        else {
             return Err(CodecError::Other(format!(
                 "indexer group index {index} out of bounds for length {}",
                 self.groups.len()
             )));
         };
-        let Some((offset, size)) =
-            checked_subchunk_offset_size(self.shard_index.as_slice(), shard_index_idx)?
-        else {
-            return Ok(Outcome::done());
-        };
-        let sub_src = subchunk_source(
+        let task = self.codec.plan_subchunk(
             &self.source,
+            self.shard_index.as_slice(),
             self.index_encoded_size,
-            self.codec.index_location,
-            offset,
-            size,
-        )?;
-        let task = self.codec.inner_codecs.clone().plan_decode(
-            sub_src,
-            &group.subchunk_shape,
+            shard_index_idx,
+            subchunk_shape,
             DecodeRequest {
-                indexer: PlanIndexer::Shared(Arc::clone(group) as Arc<dyn crate::array::Indexer>),
+                indexer: PlanIndexer::Shared(Arc::clone(indexer)),
                 target: TaskTarget::Value,
             },
             &self.options,
         )?;
         Ok(task.into_outcome())
+    }
+}
+
+/// Returns `true` if `target` has the layout of `data_type`: one optional layer per optional nesting level over fixed-size elements.
+fn target_matches_data_type(
+    data_type: &crate::array::DataType,
+    target: &ArrayBytesTarget<'_>,
+) -> bool {
+    use crate::array::DataType;
+    match (data_type, target) {
+        (DataType::Optional(optional), ArrayBytesTarget::Optional(optional_target)) => {
+            target_matches_data_type(optional.data_type(), optional_target.data())
+        }
+        (DataType::Fixed(fixed), ArrayBytesTarget::Fixed(view)) => {
+            view.data_type_size() == fixed.size()
+        }
+        _ => false,
     }
 }
 
@@ -1131,29 +1141,18 @@ impl ShardingCodecBound {
             }
         }
 
-        let sub_req = DecodeRequest {
-            indexer: PlanIndexer::Subset(relative),
-            target,
-        };
-        let Some((offset, size)) = checked_subchunk_offset_size(shard_index, shard_index_idx)?
-        else {
-            return Ok(Task::ready(place_fill_value(
-                self.data_type(),
-                &self.fill_value,
-                sub_req,
-            )?));
-        };
-        validate_subchunk_encoded_size(&self.inner_codecs, &subchunk_shape, size)?;
-        let sub_src = subchunk_source(
+        self.plan_subchunk(
             source,
+            shard_index,
             index_encoded_size,
-            self.index_location,
-            offset,
-            size,
-        )?;
-        self.inner_codecs
-            .clone()
-            .plan_decode(sub_src, &subchunk_shape, sub_req, options)
+            shard_index_idx,
+            &subchunk_shape,
+            DecodeRequest {
+                indexer: PlanIndexer::Subset(relative),
+                target,
+            },
+            options,
+        )
     }
 
     /// Plan the subchunk decodes for a validated `request` once `shard_index` is available.
@@ -1165,7 +1164,7 @@ impl ShardingCodecBound {
         shard_index: ShardIndex,
         index_encoded_size: u64,
         subchunk_grid: &RegularBoundedChunkGrid,
-        request: DecodeRequest<'a>,
+        mut request: DecodeRequest<'a>,
         options: &CodecOptions,
     ) -> Result<Outcome<'a>, CodecError> {
         if request.indexer.as_indexer().is_empty() {
@@ -1196,6 +1195,15 @@ impl ShardingCodecBound {
                 request.target,
                 options,
             )
+        } else if let Some(groups) = self.box_groups(subchunk_grid, &mut request)? {
+            self.plan_subchunks_boxes(
+                source,
+                shard_index,
+                index_encoded_size,
+                groups,
+                request.target,
+                options,
+            )
         } else {
             self.plan_subchunks_indexer(
                 source,
@@ -1206,6 +1214,181 @@ impl ShardingCodecBound {
                 options,
             )
         }
+    }
+
+    /// Group a box list indexer (see [`Indexer::as_array_subsets`]) by subchunk, if its decoded
+    /// pieces can be copied into the boxes of the target: a target that is (or reshapes to) a flat
+    /// `[len]` target, or a returned value of a fixed-size data type.
+    ///
+    /// A target is reshaped to `[len]` in place when the box list is grouped.
+    fn box_groups(
+        &self,
+        subchunk_grid: &RegularBoundedChunkGrid,
+        request: &mut DecodeRequest<'_>,
+    ) -> Result<Option<BoxGroups>, CodecError> {
+        let indexer = request.indexer.as_indexer();
+        let Some(boxes) = indexer.as_array_subsets() else {
+            return Ok(None);
+        };
+        let len = indexer.len();
+        let flat = match &mut request.target {
+            TaskTarget::Value => optional_innermost(self.data_type()).is_fixed(),
+            target => target
+                .with_target_mut(|t| t.shape() == [len] || t.reshape_in_place(&[len]))
+                .unwrap_or(false),
+        };
+        if !flat {
+            return Ok(None);
+        }
+        BoxGroups::new(subchunk_grid, &boxes, len).map(Some)
+    }
+
+    /// Plan `request` of the subchunk at `shard_index_idx` with `subchunk_shape`, or place the
+    /// fill value if the subchunk is missing.
+    #[expect(clippy::too_many_arguments)]
+    fn plan_subchunk<'a>(
+        &self,
+        source: &ByteSource<'a>,
+        shard_index: &[u64],
+        index_encoded_size: u64,
+        shard_index_idx: usize,
+        subchunk_shape: &[NonZeroU64],
+        request: DecodeRequest<'a>,
+        options: &CodecOptions,
+    ) -> Result<Task<'a>, CodecError> {
+        let Some((offset, size)) = checked_subchunk_offset_size(shard_index, shard_index_idx)?
+        else {
+            return Ok(Task::ready(place_fill_value(
+                self.data_type(),
+                &self.fill_value,
+                request,
+            )?));
+        };
+        validate_subchunk_encoded_size(&self.inner_codecs, subchunk_shape, size)?;
+        let sub_src = subchunk_source(
+            source,
+            index_encoded_size,
+            self.index_location,
+            offset,
+            size,
+        )?;
+        self.inner_codecs
+            .clone()
+            .plan_decode(sub_src, subchunk_shape, request, options)
+    }
+
+    /// Plan decoding of a box list grouped by subchunk: one planned decode of each subchunk's box
+    /// pieces, copied run by run into the boxes of a flat `[len]` target.
+    fn plan_subchunks_boxes<'a>(
+        self: Arc<Self>,
+        source: ByteSource<'a>,
+        shard_index: ShardIndex,
+        index_encoded_size: u64,
+        groups: BoxGroups,
+        target: TaskTarget<'a>,
+        options: &CodecOptions,
+    ) -> Result<Outcome<'a>, CodecError> {
+        if let Some(output) = target.as_target()
+            && !target_matches_data_type(self.data_type(), output)
+        {
+            return Err(CodecError::Other(
+                "the output target does not match the data type".to_string(),
+            ));
+        }
+
+        let mut target = target;
+        if let [group] = groups.groups.as_slice() {
+            // Every box lies in this subchunk, so its pieces are the boxes, in order.
+            let shape = group.indexer.output_shape();
+            if target
+                .with_target_mut(|t| t.shape() == shape || t.reshape_in_place(&shape))
+                .unwrap_or(true)
+            {
+                let task = self.plan_subchunk(
+                    &source,
+                    shard_index.as_slice(),
+                    index_encoded_size,
+                    group.subchunk_index,
+                    &group.subchunk_shape,
+                    DecodeRequest {
+                        indexer: PlanIndexer::Shared(Arc::clone(&group.indexer)),
+                        target,
+                    },
+                    options,
+                )?;
+                return Ok(task.into_outcome());
+            }
+        }
+
+        // A returned value is decoded into an owned flat output.
+        let (owned, mut target) = match target {
+            TaskTarget::Value => {
+                let (owned, target) = OwnedOutput::new(self.data_type(), &[groups.len])?
+                    .ok_or_else(|| {
+                        CodecError::Other("expected a fixed-size data type".to_string())
+                    })?;
+                (Some(owned), TaskTarget::Owned(target))
+            }
+            target => (None, target),
+        };
+        let requests = groups
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.subchunk_index,
+                    group.subchunk_shape.clone(),
+                    Arc::clone(&group.indexer),
+                )
+            })
+            .collect();
+        let inner_concurrency = self
+            .inner_codecs
+            .recommended_concurrency(&self.subchunk_shape)?;
+        let codec_for_join = Arc::clone(&self);
+        let indexed = Arc::new(ShardingIndexerTasks {
+            codec: self,
+            source,
+            shard_index,
+            index_encoded_size,
+            groups: requests,
+            inner_concurrency,
+            options: *options,
+        });
+        Ok(Outcome::Fork {
+            children: Children::Indexed(indexed),
+            join: Some(Join::collect(move |values, _ctx| {
+                let decoded = values
+                    .into_iter()
+                    .map(|value| match value {
+                        TaskValue::None => Ok(None),
+                        TaskValue::Array(bytes) => Ok(Some(bytes)),
+                        _ => Err(CodecError::Other(
+                            "expected decoded subchunk array bytes".to_string(),
+                        )),
+                    })
+                    .collect::<Result<Vec<_>, CodecError>>()?;
+                target
+                    .with_target_mut(|output| {
+                        groups.copy_into(
+                            &decoded,
+                            output,
+                            codec_for_join.data_type(),
+                            &codec_for_join.fill_value,
+                        )
+                    })
+                    .ok_or_else(|| CodecError::Other("expected an output target".to_string()))??;
+                drop(target);
+                match owned {
+                    // SAFETY: the pieces of the boxes cover the output, every one was copied or
+                    // filled, and the target was dropped.
+                    Some(owned) => Ok(Outcome::Value(TaskValue::Array(unsafe {
+                        owned.into_array_bytes()
+                    }?))),
+                    None => Ok(Outcome::done()),
+                }
+            })),
+        })
     }
 
     /// Plan multi-subchunk decoding for a non-empty array subset across all placement paths.
@@ -1419,43 +1602,36 @@ impl ShardingCodecBound {
             let shard_index_idx =
                 usize::try_from(subchunk_index).map_err(|_| shard_index_out_of_bounds())?;
             let sub_shape = group.subchunk_shape.clone();
-            let sub_req = DecodeRequest {
-                indexer: PlanIndexer::Shared(Arc::new(group)),
-                target: request.target,
-            };
-            let Some((offset, size)) =
-                checked_subchunk_offset_size(shard_index.as_slice(), shard_index_idx)?
-            else {
-                return place_fill_value(self.data_type(), &self.fill_value, sub_req);
-            };
-            validate_subchunk_encoded_size(&self.inner_codecs, &sub_shape, size)?;
-            let sub_src = subchunk_source(
+            let task = self.plan_subchunk(
                 &source,
+                shard_index.as_slice(),
                 index_encoded_size,
-                self.index_location,
-                offset,
-                size,
+                shard_index_idx,
+                &sub_shape,
+                DecodeRequest {
+                    indexer: PlanIndexer::Shared(Arc::new(group)),
+                    target: request.target,
+                },
+                options,
             )?;
-            let task = self
-                .inner_codecs
-                .clone()
-                .plan_decode(sub_src, &sub_shape, sub_req, options)?;
             return Ok(task.into_outcome());
         }
 
-        let groups: Vec<(usize, Arc<SubchunkIndices>)> = groups_map
-            .into_iter()
-            .map(|(subchunk_index, group)| {
-                let idx =
-                    usize::try_from(subchunk_index).map_err(|_| shard_index_out_of_bounds())?;
-                Ok((idx, Arc::new(group)))
-            })
-            .collect::<Result<_, CodecError>>()?;
+        let mut groups = Vec::with_capacity(groups_map.len());
+        let mut join_groups = Vec::with_capacity(groups_map.len());
+        for (subchunk_index, group) in groups_map {
+            let idx = usize::try_from(subchunk_index).map_err(|_| shard_index_out_of_bounds())?;
+            let group = Arc::new(group);
+            groups.push((
+                idx,
+                group.subchunk_shape.clone(),
+                Arc::clone(&group) as Arc<dyn Indexer>,
+            ));
+            join_groups.push(group);
+        }
         let inner_concurrency = self
             .inner_codecs
             .recommended_concurrency(&self.subchunk_shape)?;
-        let join_groups: Vec<Arc<SubchunkIndices>> =
-            groups.iter().map(|(_, g)| Arc::clone(g)).collect();
         let codec_for_join = Arc::clone(&self);
         let indexed = Arc::new(ShardingIndexerTasks {
             codec: self,
