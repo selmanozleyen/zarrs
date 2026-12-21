@@ -23,11 +23,13 @@ use zarrs_storage::{
 mod direct_io;
 mod flush;
 mod multipart;
+mod read_buffers;
 mod staging;
 use flush::FlushState;
 use lru::LruCache;
 use multipart::{FilesystemMultipartWriter, MULTIPART_PREFERRED_PART_SIZE};
 use positioned_io::{RandomAccessFile, ReadAt, WriteAt};
+use read_buffers::ReadBuffers;
 use staging::{is_staging_file, StagingFile};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -326,6 +328,7 @@ pub(crate) struct StoreInner {
     options: FilesystemStoreOptions,
     handle_cache: Option<HandleCache>,
     flush: FlushState,
+    read_buffers: Arc<ReadBuffers>,
 }
 
 /// Alias for [`SyncFilesystemStore`].
@@ -365,6 +368,7 @@ impl SyncFilesystemStore {
                 options,
                 handle_cache,
                 flush,
+                read_buffers: ReadBuffers::new(READ_BUFFERS_KEPT_BYTES),
             }),
             sort: false,
         }
@@ -681,8 +685,12 @@ impl SyncFilesystemStore {
     }
 }
 
-/// Read `byte_range` of `file` of `file_size` bytes.
+/// The most capacity of read buffers a store keeps for reuse.
+const READ_BUFFERS_KEPT_BYTES: usize = 64 << 20;
+
+/// Read `byte_range` of `file` of `file_size` bytes into a buffer of `buffers`.
 fn read_range(
+    buffers: &Arc<ReadBuffers>,
     file: &RandomAccessFile,
     file_size: u64,
     byte_range: ByteRange,
@@ -694,7 +702,7 @@ fn read_range(
     let length = usize::try_from(range.end - range.start).unwrap();
 
     // Read at position
-    let mut buffer = Vec::with_capacity(length);
+    let mut buffer = buffers.take(length);
     let spare = buffer.spare_capacity_mut();
     // SAFETY: We're reading into uninitialised memory, which is safe because
     // read_exact_at will fill all bytes or return an error
@@ -704,7 +712,7 @@ fn read_range(
     unsafe {
         buffer.set_len(length);
     }
-    Ok(Bytes::from(buffer))
+    Ok(buffers.share(buffer))
 }
 
 impl SyncReadableStorageTraits for SyncFilesystemStore {
@@ -751,7 +759,7 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         let file_size = handle.size;
 
         let out = byte_ranges
-            .map(|byte_range| read_range(file, file_size, byte_range))
+            .map(|byte_range| read_range(&self.inner.read_buffers, file, file_size, byte_range))
             .collect::<Vec<_>>();
 
         Ok(Some((
@@ -775,7 +783,13 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         let Some(handle) = self.open_or_cached(key)? else {
             return Ok(None);
         };
-        read_range(&handle.file, handle.size, byte_range).map(Some)
+        read_range(
+            &self.inner.read_buffers,
+            &handle.file,
+            handle.size,
+            byte_range,
+        )
+        .map(Some)
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {

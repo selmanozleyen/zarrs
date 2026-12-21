@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement `SyncWritableStorageTraits::set_multipart` on `SyncFilesystemStore` (when `direct_io` is disabled), staging parts into `.zarrs.tmp` files with vectored writes, arbitrary offset `patch` (`MultipartPatch::Anywhere`), configured durability, and atomic `rename` on `finish`
 
 ### Changed
+- Reuse read buffers: a buffer read into by `get_partial_many` and `get_partial` is kept for a later read of the same size class (rounded up to a power of two) once its bytes are dropped, up to 64 MiB per store, so concurrent reads decoded on other threads no longer free and fault in large buffers under the allocator's lock
 - Rename `FilesystemStore` to `SyncFilesystemStore` and keep `FilesystemStore` as an alias
 - **Breaking**: Bump `zarrs_storage` to 0.5.0
 - **Breaking**: Bump MSRV to 1.92 (11 December, 2025)
