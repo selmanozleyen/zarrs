@@ -15,6 +15,8 @@ mod offload;
 mod prefetch;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use chunk_reads::retrieve_chunks_with;
+#[cfg(not(target_arch = "wasm32"))]
 pub use chunk_reads::{ChunkRead, ChunkReadError, PreparedSlot, retrieve_chunks_into};
 
 #[cfg(feature = "async")]

@@ -20,7 +20,7 @@ use zarrs_codec::{
     ArrayBytesTarget, ArrayCodecTraits, ArrayToBytesCodecTraits, CodecError, CodecOptions,
     CowBytes, copy_fill_value_into,
 };
-use zarrs_storage::{Bytes, ReadHints, StoreKey, SyncReadableStorageTraits};
+use zarrs_storage::{Bytes, ReadHints, StorageError, StoreKey, SyncReadableStorageTraits};
 
 use super::{
     ChunkIoProbe, ChunkIoSample, SyncIoHint, drive_prepare_then_with_io_hint, drive_with_io_hint,
@@ -28,7 +28,8 @@ use super::{
 use crate::IntoConcurrentLimitIterator;
 use crate::array::codec::CodecIoError;
 use crate::array::codec::planned_partial_decoder::{
-    expect_prepared_value, plan_and_drive_ranged_whole_decode_into_sync, should_ranged_whole_decode,
+    NoExternalHandle, expect_prepared_value, plan_and_drive_decode_into_sync,
+    plan_and_drive_ranged_whole_decode_into_sync, should_ranged_whole_decode,
 };
 use crate::array::{ChunkShape, CodecChainBound, Resources};
 
@@ -41,6 +42,12 @@ pub struct ChunkReadError {
     /// Why it failed.
     #[source]
     pub source: CodecIoError,
+}
+
+impl From<ChunkReadError> for crate::array::ArrayError {
+    fn from(err: ChunkReadError) -> Self {
+        err.source.into()
+    }
 }
 
 impl ChunkReadError {
@@ -60,7 +67,7 @@ pub struct ChunkRead<'a> {
     pub shape: ChunkShape,
     /// The elements of the chunk to read, e.g. an [`ArraySubset`](crate::array::ArraySubset) or a
     /// box list such as `Vec<ArraySubset>`.
-    pub indexer: &'a dyn Indexer,
+    pub indexer: PlanIndexer<'a>,
     /// Where the elements of `indexer` are written, with as many elements as `indexer`.
     ///
     /// The targets of the chunks of a read must be disjoint.
@@ -131,10 +138,36 @@ pub fn retrieve_chunks_into(
     options: &CodecOptions,
     resources: &Resources,
 ) -> Result<(), ChunkReadError> {
-    if reads.is_empty() {
+    let reads: Vec<Mutex<Option<ChunkRead<'_>>>> = reads
+        .into_iter()
+        .map(|read| Mutex::new(Some(read)))
+        .collect();
+    retrieve_chunks_with(
+        codecs,
+        storage,
+        reads.len(),
+        &|index| Ok(lock(&reads[index]).take().expect("each chunk is read once")),
+        options,
+        resources,
+    )
+}
+
+/// [`retrieve_chunks_into`] for `num_chunks` chunks, each [`ChunkRead`] made by `read` from its
+/// index only when the chunk starts, so a read holds the description of a few chunks at a time.
+pub(crate) fn retrieve_chunks_with<'a, E>(
+    codecs: &Arc<CodecChainBound>,
+    storage: &Arc<dyn SyncReadableStorageTraits>,
+    num_chunks: usize,
+    read: &(dyn Fn(usize) -> Result<ChunkRead<'a>, E> + Sync),
+    options: &CodecOptions,
+    resources: &Resources,
+) -> Result<(), E>
+where
+    E: From<ChunkReadError> + Send,
+{
+    if num_chunks == 0 {
         return Ok(());
     }
-    let num_chunks = reads.len();
     let decoders = match resources.compute_target() {
         0 => rayon::current_num_threads(),
         target => target,
@@ -161,20 +194,23 @@ pub fn retrieve_chunks_into(
         .then(|| ChunkIoProbe::new(num_chunks, readers, decoders, resources))
         .flatten();
     let deferred = Mutex::new(Vec::new());
-    reads.concurrent_limit(decoders).try_for_each(|mut read| {
-        let sample = match probe.as_ref().map(ChunkIoProbe::begin) {
-            None => None,
-            Some(Some(sample)) => Some(sample),
-            Some(None) => {
-                lock(&deferred).push(read);
-                return Ok(());
-            }
-        };
-        let sample = probe
-            .as_ref()
-            .zip(sample.filter(|sample| sample.is_timed()));
-        reader.run(&mut read, &chunk_resources, sample)
-    })?;
+    (0..num_chunks)
+        .concurrent_limit(decoders)
+        .try_for_each(|index| -> Result<(), E> {
+            let sample = match probe.as_ref().map(ChunkIoProbe::begin) {
+                None => None,
+                Some(Some(sample)) => Some(sample),
+                Some(None) => {
+                    lock(&deferred).push(index);
+                    return Ok(());
+                }
+            };
+            let sample = probe
+                .as_ref()
+                .zip(sample.filter(|sample| sample.is_timed()));
+            let mut chunk = read(index)?;
+            Ok(reader.run(&mut chunk, &chunk_resources, sample)?)
+        })?;
 
     let deferred = deferred
         .into_inner()
@@ -184,7 +220,7 @@ pub fn retrieve_chunks_into(
     }
     #[cfg(feature = "async")]
     {
-        two_step::read(&reader, deferred, readers, chunk_resources)
+        two_step::read(&reader, &deferred, read, readers, chunk_resources)
     }
     #[cfg(not(feature = "async"))]
     {
@@ -299,7 +335,7 @@ impl ChunkReader<'_> {
         resources: &Resources,
         sample: Option<(&ChunkIoProbe, ChunkIoSample)>,
     ) -> Result<(), CodecIoError> {
-        if self.fetches_whole(read.indexer, &read.shape) {
+        if self.fetches_whole(read.indexer.as_indexer(), &read.shape) {
             let bytes = if let Some((probe, sample)) = sample {
                 let sample = sample.restart();
                 let bytes = self.storage.get(&read.key);
@@ -318,7 +354,7 @@ impl ChunkReader<'_> {
             );
         }
         let handle = (Arc::clone(self.storage), read.key.clone());
-        if Self::covers(read.indexer, &read.shape) {
+        if Self::covers(read.indexer.as_indexer(), &read.shape) {
             let result = plan_and_drive_ranged_whole_decode_into_sync(
                 self.codecs.clone(),
                 &handle,
@@ -335,7 +371,7 @@ impl ChunkReader<'_> {
         // Time the drive's first request, so a slow store shows as slow even when it is hidden
         // in a partial read whose decode may take the time.
         let request = DecodeRequest {
-            indexer: PlanIndexer::Borrowed(read.indexer),
+            indexer: PlanIndexer::Borrowed(read.indexer.as_indexer()),
             target: TaskTarget::Into(read.target.reborrow()),
         };
         let io_hint = SyncIoHint::default();
@@ -361,7 +397,26 @@ impl ChunkReader<'_> {
         if let Some((probe, sample)) = sample {
             probe.end_measured(sample, io_hint.measured_io_ns());
         }
-        result
+        match result {
+            // The chunk changed between the requests of the read: read and decode all of it
+            Err(CodecIoError::Storage(StorageError::PreconditionFailed(_))) => {
+                let source = match self.storage.get(&read.key)? {
+                    Some(encoded) => ByteSource::memory(CowBytes::Shared(encoded)),
+                    None => ByteSource::missing(),
+                };
+                plan_and_drive_decode_into_sync(
+                    self.codecs.clone(),
+                    source,
+                    &NoExternalHandle,
+                    &read.shape,
+                    read.indexer.as_indexer(),
+                    &mut read.target,
+                    self.options,
+                    resources,
+                )
+            }
+            result => result,
+        }
     }
 }
 
@@ -401,7 +456,6 @@ mod two_step {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use futures::{StreamExt, TryStreamExt};
-    use zarrs_chunk_grid::Indexer;
     use zarrs_codec::plan::{DecodeRequest, PlanIndexer, TaskTarget};
     use zarrs_codec::{ArrayBytesTarget, ArrayCodecTraits};
     use zarrs_storage::storage_adapter::sync_to_async::{
@@ -424,23 +478,30 @@ mod two_step {
     /// Read and decode `deferred` in two steps. This thread drives the chunks, as many at once
     /// as keep `readers` busy within the fetched bytes limit: their requests run on a pool of
     /// `readers` threads, and each decode runs single-threaded on Rayon as its bytes land.
-    pub(super) fn read(
+    pub(super) fn read<'a, E>(
         reader: &ChunkReader<'_>,
-        deferred: Vec<ChunkRead<'_>>,
+        deferred: &[usize],
+        read: &(dyn Fn(usize) -> Result<ChunkRead<'a>, E> + Sync),
         readers: usize,
         chunk_resources: Resources,
-    ) -> Result<(), ChunkReadError> {
+    ) -> Result<(), E>
+    where
+        E: From<ChunkReadError>,
+    {
         let pooled: Arc<PooledStorage> = Arc::new(SyncToAsyncStorageAdapter::new(
             Arc::clone(reader.storage),
             IoPoolSpawnBlocking(reader_pool(readers)),
         ));
-        // Hold no more chunks' worth of decoded elements than the fetched bytes limit
+        // Hold no more chunks' worth of decoded elements than the fetched bytes limit, judged by
+        // the first chunk
+        let mut chunks = deferred.iter().map(|&index| read(index));
+        let first = chunks.next().expect("deferred chunks")?;
         let elem_size = fixed_decoded_elem_size(reader.codecs.data_type()).unwrap_or(1);
-        let chunk_bytes = deferred
-            .iter()
-            .map(|read| read.indexer.len().saturating_mul(elem_size))
-            .max()
-            .unwrap_or(1)
+        let chunk_bytes = first
+            .indexer
+            .as_indexer()
+            .len()
+            .saturating_mul(elem_size)
             .max(1);
         let in_flight = chunk_resources
             .fetched_bytes_limit()
@@ -452,12 +513,13 @@ mod two_step {
         let (pooled, resources) = (&pooled, &resources);
         with_offload_scope(|| {
             futures::executor::block_on(
-                futures::stream::iter(deferred)
-                    .map(|read| async move {
-                        let key = read.key.clone();
-                        run(reader, read, pooled, resources)
+                futures::stream::iter(std::iter::once(Ok(first)).chain(chunks))
+                    .map(|chunk| async move {
+                        let chunk = chunk?;
+                        let key = chunk.key.clone();
+                        run(reader, chunk, pooled, resources)
                             .await
-                            .map_err(|err| ChunkReadError::new(&key, err))
+                            .map_err(|err| ChunkReadError::new(&key, err).into())
                     })
                     .buffer_unordered(in_flight)
                     .try_for_each(|()| futures::future::ready(Ok(()))),
@@ -487,12 +549,12 @@ mod two_step {
         // given back to the caller.
         let (indexer, mut target) = unsafe {
             (
-                std::mem::transmute::<&dyn Indexer, &'static dyn Indexer>(indexer),
+                std::mem::transmute::<PlanIndexer<'_>, PlanIndexer<'static>>(indexer),
                 std::mem::transmute::<ArrayBytesTarget<'_>, ArrayBytesTarget<'static>>(target),
             )
         };
         let options = reader.options;
-        if reader.fetches_whole(indexer, &shape) {
+        if reader.fetches_whole(indexer.as_indexer(), &shape) {
             let bytes = pooled.get(&key).await?;
             let (codecs, options, resources) =
                 (Arc::clone(reader.codecs), *options, resources.clone());
@@ -509,7 +571,7 @@ mod two_step {
             .await?;
         }
         let handle = (Arc::clone(pooled), key);
-        if ChunkReader::covers(indexer, &shape) {
+        if ChunkReader::covers(indexer.as_indexer(), &shape) {
             let task = plan_ranged_whole_decode_static(
                 reader.codecs.clone(),
                 &shape,
@@ -520,7 +582,7 @@ mod two_step {
             return Ok(());
         }
         let request = DecodeRequest {
-            indexer: PlanIndexer::Borrowed(indexer),
+            indexer,
             target: TaskTarget::Into(target),
         };
         match reader.plan_partial(&shape, request, prepared)? {
@@ -662,8 +724,8 @@ mod tests {
                     key: array.chunk_key(chunk)?,
                     shape: array.chunk_shape(chunk)?,
                     indexer: match chunk_boxes.as_slice() {
-                        [subset] => subset,
-                        _ => chunk_boxes,
+                        [subset] => PlanIndexer::Borrowed(subset),
+                        _ => PlanIndexer::Borrowed(chunk_boxes),
                     },
                     target: ArrayBytesTarget::from(view),
                     prepared: None,
@@ -717,7 +779,7 @@ mod tests {
         let read = ChunkRead {
             key: key.clone(),
             shape: array.chunk_shape(&[1, 0])?,
-            indexer: &boxes,
+            indexer: PlanIndexer::Borrowed(&boxes),
             target: ArrayBytesTarget::from(view),
             prepared: None,
         };
@@ -767,7 +829,7 @@ mod tests {
                 vec![ChunkRead {
                     key: array.chunk_key(chunk)?,
                     shape: array.chunk_shape(chunk)?,
-                    indexer: boxes,
+                    indexer: PlanIndexer::Borrowed(boxes),
                     target: ArrayBytesTarget::from(view),
                     prepared: Some(slot),
                 }],
@@ -826,6 +888,7 @@ mod tests {
     }
 
     /// A store whose every request takes `delay`, recording the most requests in flight at once.
+    #[cfg(feature = "async")]
     struct SlowStore {
         inner: Arc<MemoryStore>,
         delay: Duration,
@@ -833,6 +896,7 @@ mod tests {
         peak: std::sync::atomic::AtomicUsize,
     }
 
+    #[cfg(feature = "async")]
     impl SyncReadableStorageTraits for SlowStore {
         fn get_partial_many<'a>(
             &'a self,
@@ -903,7 +967,7 @@ mod tests {
                 reads.push(ChunkRead {
                     key: array.chunk_key(&[shard as u64, 0])?,
                     shape: array.chunk_shape(&[shard as u64, 0])?,
-                    indexer: &boxes,
+                    indexer: PlanIndexer::Borrowed(&boxes),
                     target: ArrayBytesTarget::from(view),
                     prepared: Some(slot),
                 });
@@ -968,7 +1032,7 @@ mod tests {
                     reads.push(ChunkRead {
                         key: array.chunk_key(&[chunk, 0])?,
                         shape: array.chunk_shape(&[chunk, 0])?,
-                        indexer: &*ALL,
+                        indexer: PlanIndexer::Borrowed(&*ALL),
                         target: ArrayBytesTarget::from(view),
                         prepared: None,
                     });
