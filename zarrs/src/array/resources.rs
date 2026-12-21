@@ -306,9 +306,9 @@ impl Resources {
 /// A multi-chunk read that can move its requests to a pool of reader threads first times a request
 /// to see if the store is slower than [`Resources::sync_io_pool_threshold`], at the cost of about a
 /// request's time. Given a [`StoreLatency`] that an earlier read found slow, a read moves its
-/// requests at once; one that finds a request on the reader pool faster than the threshold records
-/// that, so a store that has become fast (say, once its files are in the page cache) is timed
-/// again by the next read.
+/// requests at once; one that finds a request on the reader pool faster than the threshold, net of
+/// moving its bytes at a gigabyte per second, records that, so a store that has become fast (say,
+/// once its files are in the page cache) is timed again by the next read.
 ///
 /// Used by synchronous reads of many chunks with the `async` feature, not from a Rayon worker.
 /// Keep one per store: clones share the latency.
