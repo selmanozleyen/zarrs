@@ -4049,6 +4049,8 @@ mod wasm_chunk_io {
 
         pub(crate) fn end_fetch(&self, _sample: ChunkIoSample) {}
 
+        pub(crate) fn end_fetch_bytes(&self, _sample: ChunkIoSample, _len: usize) {}
+
         pub(crate) fn end_run(&self, _sample: ChunkIoSample) {}
     }
 

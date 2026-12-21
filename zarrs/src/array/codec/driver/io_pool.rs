@@ -514,6 +514,12 @@ pub(crate) enum ChunkWork<F, P> {
     Pool { job: P, budget_bytes: usize },
 }
 
+/// How fast a timed request is assumed to move its bytes, 4 GB/s, so that a large value read
+/// quickly is not taken for a slow request. A store that moves bytes faster than this (one that
+/// hands out bytes it holds without copying them) can be taken for fast when it is slow, and one
+/// that moves them slower (say, faulting in a fresh buffer) for slow when it is fast.
+const FETCH_ALLOWANCE_BYTES_PER_NS: u64 = 4;
+
 const PROBE_UNSAMPLED: u8 = 0;
 const PROBE_FAST: u8 = 1;
 const PROBE_SLOW: u8 = 2;
@@ -593,6 +599,17 @@ impl ChunkIoProbe {
     pub(crate) fn end_fetch(&self, sample: ChunkIoSample) {
         if let ChunkIoSample(Some(start)) = sample {
             self.record(start, true);
+        }
+    }
+
+    /// Finish a sample that timed a single storage request of `len` bytes, judged net of moving
+    /// them at [`FETCH_ALLOWANCE_BYTES_PER_NS`].
+    #[inline]
+    pub(crate) fn end_fetch_bytes(&self, sample: ChunkIoSample, len: usize) {
+        if let ChunkIoSample(Some(start)) = sample {
+            let moving = Duration::from_nanos(len as u64 / FETCH_ALLOWANCE_BYTES_PER_NS);
+            let net = start.elapsed().saturating_sub(moving);
+            self.record_ns(u64::try_from(net.as_nanos()).unwrap_or(u64::MAX), true);
         }
     }
 

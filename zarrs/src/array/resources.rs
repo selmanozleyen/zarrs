@@ -345,7 +345,8 @@ impl StoreLatency {
         }))
     }
 
-    /// The latest recorded request latency, if any.
+    /// The latest recorded request latency, if any. That of a whole chunk fetch is net of an
+    /// allowance for moving its bytes.
     #[must_use]
     pub fn get(&self) -> Option<Duration> {
         self.latest().map(|(latency, _)| latency)

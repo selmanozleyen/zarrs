@@ -261,10 +261,6 @@ where
     }
 }
 
-/// The slow end of how fast a store copies a whole chunk from memory (the page cache): 4 GB/s.
-#[cfg(not(target_arch = "wasm32"))]
-const PAGE_CACHE_BYTES_PER_NS: u64 = 4;
-
 /// The most reader threads of a two-step read.
 const MAX_READERS: usize = 128;
 
@@ -447,34 +443,25 @@ impl ChunkReader<'_> {
         result
     }
 
-    /// Get all of the chunk at `key` with one request. A timed `sample` times the request net of
-    /// moving its bytes at [`PAGE_CACHE_BYTES_PER_NS`], so a large chunk of a fast store is not
-    /// taken for a slow store.
+    /// Get all of the chunk at `key` with one request, which a timed `sample` times net of moving
+    /// its bytes.
     fn get_whole(
         &self,
         key: &StoreKey,
         sample: Option<(&ChunkIoProbe, ChunkIoSample)>,
     ) -> Result<Option<Bytes>, StorageError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some((probe, sample)) = sample {
-            let start = std::time::Instant::now();
-            let bytes = self.storage.get(key);
-            let len = bytes
-                .as_ref()
-                .ok()
-                .and_then(Option::as_ref)
-                .map_or(0, Bytes::len);
-            let moving = Duration::from_nanos(len as u64 / PAGE_CACHE_BYTES_PER_NS);
-            let net = start.elapsed().saturating_sub(moving);
-            probe.end_measured(
-                sample,
-                Some(u64::try_from(net.as_nanos()).unwrap_or(u64::MAX)),
-            );
-            return bytes;
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = sample;
-        self.storage.get(key)
+        let Some((probe, sample)) = sample else {
+            return self.storage.get(key);
+        };
+        let sample = sample.restart();
+        let bytes = self.storage.get(key);
+        let len = bytes
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(0, Bytes::len);
+        probe.end_fetch_bytes(sample, len);
+        bytes
     }
 
     /// Read all of `read`'s chunk with one request and decode its elements, as when the chunk
@@ -1262,8 +1249,8 @@ mod tests {
         Ok(())
     }
 
-    /// A whole chunk fetch is timed net of moving its bytes: 0.5 ms for a 4 MiB chunk is a fast
-    /// store, read inline, and 0.5 ms for a small chunk a slow one.
+    /// A whole chunk fetch is timed net of an allowance for moving its bytes: 0.5 ms for a 4 MiB
+    /// uncompressed chunk is within it, read inline, while 0.5 ms for a small chunk is slow.
     #[cfg(feature = "async")]
     #[test]
     fn retrieve_chunks_into_times_a_whole_chunk_net_of_its_bytes()
