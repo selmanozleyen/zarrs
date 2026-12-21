@@ -167,7 +167,10 @@ impl IoPool {
     fn enqueue(&self, job: Job) {
         let mut state = lock(&self.inner.0);
         state.queue.push_back(job);
-        let need_spawn = state.idle == 0 && state.threads < self.max_threads && !state.shutdown;
+        // A worker counts as idle until it wakes and takes a job, so compare against the queue:
+        // a burst of jobs onto fewer idle workers spawns workers for the rest.
+        let need_spawn =
+            state.queue.len() > state.idle && state.threads < self.max_threads && !state.shutdown;
         if need_spawn {
             state.threads += 1;
             let idx = state.threads - 1;
@@ -1249,6 +1252,39 @@ impl<'r, 'a, H: SyncBytesPartialDecoderTraits + ?Sized> UnitRunner<'r, 'a, H> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    /// A burst of jobs onto idle workers that have not woken yet still runs every job at once.
+    #[test]
+    fn io_pool_spawns_for_a_burst_onto_idle_workers() {
+        let pool = IoPool::new(8);
+        // Leave two idle workers
+        pool.scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {});
+            }
+        });
+        // Each job waits for all 8 to be running at once, or gives up after a while
+        let running = (Mutex::new(0usize), Condvar::new());
+        let all_ran_at_once = AtomicBool::new(true);
+        pool.scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut count = lock(&running.0);
+                    *count += 1;
+                    running.1.notify_all();
+                    let (count, timeout) = running
+                        .1
+                        .wait_timeout_while(count, Duration::from_secs(10), |count| *count < 8)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if timeout.timed_out() {
+                        all_ran_at_once.store(false, Ordering::SeqCst);
+                    }
+                    drop(count);
+                });
+            }
+        });
+        assert!(all_ran_at_once.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn io_pool_runs_more_concurrent_jobs_than_compute_threads() {
