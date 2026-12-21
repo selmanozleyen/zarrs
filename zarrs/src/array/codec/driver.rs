@@ -17,16 +17,18 @@ mod prefetch;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use chunk_reads::retrieve_chunks_with;
 #[cfg(not(target_arch = "wasm32"))]
-pub use chunk_reads::{ChunkRead, ChunkReadError, PreparedSlot, retrieve_chunks_into};
+pub use chunk_reads::{
+    ChunkRead, ChunkReadError, PreparedSlot, StoreLatency, retrieve_chunks_into,
+};
 
 #[cfg(feature = "async")]
 pub use offload::async_drive_offload;
-#[cfg(all(feature = "async", not(target_arch = "wasm32")))]
-pub(crate) use offload::{run_spawned, spawn_on_rayon, with_offload_scope};
 #[cfg(feature = "async")]
 pub(crate) use offload::{
     async_drive_offload_plain, async_drive_prepare_then_offload, offload_active, should_offload,
 };
+#[cfg(all(feature = "async", not(target_arch = "wasm32")))]
+pub(crate) use offload::{run_spawned, spawn_on_rayon, with_offload_scope};
 
 use std::ops::ControlFlow;
 #[cfg(not(target_arch = "wasm32"))]
@@ -4048,6 +4050,12 @@ mod wasm_chunk_io {
 
         pub(crate) fn begin(&self) -> Option<ChunkIoSample> {
             Some(ChunkIoSample)
+        }
+
+        pub(crate) fn assume(&self, _latency_ns: u64) {}
+
+        pub(crate) fn measured_ns(&self) -> Option<u64> {
+            None
         }
 
         pub(crate) fn end_fetch(&self, _sample: ChunkIoSample) {}

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -524,6 +524,8 @@ const PROBE_SLOW: u8 = 2;
 pub(crate) struct ChunkIoProbe {
     state: AtomicU8,
     threshold_ns: u64,
+    /// The latest request latency measured, or `u64::MAX` if none.
+    measured_ns: AtomicU64,
 }
 
 impl ChunkIoProbe {
@@ -544,12 +546,32 @@ impl ChunkIoProbe {
             SyncIoDispatch::IoPool => Some(Self {
                 state: AtomicU8::new(PROBE_SLOW),
                 threshold_ns: 0,
+                measured_ns: AtomicU64::new(u64::MAX),
             }),
             SyncIoDispatch::ProbeFirst { threshold_ns } => Some(Self {
                 state: AtomicU8::new(PROBE_UNSAMPLED),
                 threshold_ns,
+                measured_ns: AtomicU64::new(u64::MAX),
             }),
         }
+    }
+
+    /// Find the store slow without sampling it if an earlier read measured a request latency of
+    /// `latency_ns` at or above the threshold.
+    pub(crate) fn assume(&self, latency_ns: u64) {
+        if latency_ns >= self.threshold_ns {
+            let _ = self.state.compare_exchange(
+                PROBE_UNSAMPLED,
+                PROBE_SLOW,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// The latest request latency measured by a sample that showed the store fast or slow.
+    pub(crate) fn measured_ns(&self) -> Option<u64> {
+        Some(self.measured_ns.load(Ordering::Relaxed)).filter(|&ns| ns != u64::MAX)
     }
 
     /// Start running a chunk inline, or return `None` if the store has been found to be slow and
@@ -610,6 +632,7 @@ impl ChunkIoProbe {
         } else {
             return;
         };
+        self.measured_ns.store(elapsed_ns, Ordering::Relaxed);
         let _ = self.state.compare_exchange(
             PROBE_UNSAMPLED,
             state,

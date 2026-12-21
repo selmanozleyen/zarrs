@@ -8,7 +8,9 @@
 //! No decode runs in parallel with itself.
 
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use rayon::iter::ParallelIterator;
 use zarrs_chunk_grid::Indexer;
@@ -106,6 +108,47 @@ impl PreparedSlot {
     }
 }
 
+/// The latest measured request latency of a store, kept by the caller across reads from it.
+///
+/// A [`retrieve_chunks_into`] read times a request to find whether the store is slow, which costs
+/// the read a request's time before its requests move to the reader pool. Given the latency an
+/// earlier read measured, a read of a store known to be slow moves them at once. The requests on
+/// the reader pool are timed too, so a store that has become fast (say, once its files are in the
+/// page cache) is sampled again.
+///
+/// Clones share the latency.
+#[derive(Debug, Clone)]
+pub struct StoreLatency(Arc<AtomicU64>);
+
+impl Default for StoreLatency {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU64::new(u64::MAX)))
+    }
+}
+
+impl StoreLatency {
+    /// Create a latency yet to be measured.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The latest measured request latency, if any.
+    #[must_use]
+    pub fn get(&self) -> Option<Duration> {
+        self.ns().map(Duration::from_nanos)
+    }
+
+    fn ns(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|&ns| ns != u64::MAX)
+    }
+
+    fn record(&self, latency: Duration) {
+        let ns = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX - 1);
+        self.0.store(ns.min(u64::MAX - 1), Ordering::Relaxed);
+    }
+}
+
 /// Retrieve the elements of each of `reads` into its target with the codecs `codecs`, reading the
 /// chunks from `storage`.
 ///
@@ -114,8 +157,9 @@ impl PreparedSlot {
 /// - each of `decoders` Rayon threads, `decoders` being [`Resources::compute_target`] (every Rayon
 ///   thread if `0`, at most the number of chunks), reads and decodes one chunk at a time with a
 ///   single-threaded decode,
-/// - while the first chunks run, a chunk's first storage request is timed, and if it takes longer
-///   than [`Resources::sync_io_pool_threshold`], the chunks that have not started are read in two
+/// - while the first chunks run, a chunk's first storage request is timed (unless `latency` holds
+///   a latency at least [`Resources::sync_io_pool_threshold`] that an earlier read measured), and
+///   if it takes longer than that threshold, the chunks that have not started are read in two
 ///   steps (with the `async` feature, from a thread that is not a Rayon worker): their storage
 ///   requests, including those of every subchunk of a shard, run on a pool of
 ///   [`Resources::io_target`] reader threads (at most 128), and each decode (of a whole chunk, or
@@ -134,6 +178,7 @@ impl PreparedSlot {
 pub fn retrieve_chunks_into(
     codecs: &Arc<CodecChainBound>,
     storage: &Arc<dyn SyncReadableStorageTraits>,
+    latency: Option<&StoreLatency>,
     reads: Vec<ChunkRead<'_>>,
     options: &CodecOptions,
     resources: &Resources,
@@ -145,6 +190,7 @@ pub fn retrieve_chunks_into(
     retrieve_chunks_with(
         codecs,
         storage,
+        latency,
         reads.len(),
         &|index| Ok(lock(&reads[index]).take().expect("each chunk is read once")),
         options,
@@ -157,6 +203,7 @@ pub fn retrieve_chunks_into(
 pub(crate) fn retrieve_chunks_with<'a, E>(
     codecs: &Arc<CodecChainBound>,
     storage: &Arc<dyn SyncReadableStorageTraits>,
+    latency: Option<&StoreLatency>,
     num_chunks: usize,
     read: &(dyn Fn(usize) -> Result<ChunkRead<'a>, E> + Sync),
     options: &CodecOptions,
@@ -193,6 +240,9 @@ where
     let probe = two_step
         .then(|| ChunkIoProbe::new(num_chunks, readers, decoders, resources))
         .flatten();
+    if let (Some(probe), Some(ns)) = (&probe, latency.and_then(StoreLatency::ns)) {
+        probe.assume(ns);
+    }
     let deferred = Mutex::new(Vec::new());
     (0..num_chunks)
         .concurrent_limit(decoders)
@@ -211,6 +261,10 @@ where
             let mut chunk = read(index)?;
             Ok(reader.run(&mut chunk, &chunk_resources, sample)?)
         })?;
+    if let (Some(latency), Some(ns)) = (latency, probe.as_ref().and_then(ChunkIoProbe::measured_ns))
+    {
+        latency.record(Duration::from_nanos(ns));
+    }
 
     let deferred = deferred
         .into_inner()
@@ -220,7 +274,7 @@ where
     }
     #[cfg(feature = "async")]
     {
-        two_step::read(&reader, &deferred, read, readers, chunk_resources)
+        two_step::read(&reader, &deferred, read, readers, latency, chunk_resources)
     }
     #[cfg(not(feature = "async"))]
     {
@@ -468,7 +522,9 @@ mod two_step {
         async_drive_offload, async_drive_prepare_then_offload, run_spawned, spawn_on_rayon,
         with_offload_scope,
     };
-    use super::{ChunkRead, ChunkReadError, ChunkReader, PlannedRead, decode_whole, lock};
+    use super::{
+        ChunkRead, ChunkReadError, ChunkReader, PlannedRead, StoreLatency, decode_whole, lock,
+    };
     use crate::array::Resources;
     use crate::array::codec::CodecIoError;
     use crate::array::codec::planned_partial_decoder::{
@@ -483,6 +539,7 @@ mod two_step {
         deferred: &[usize],
         read: &(dyn Fn(usize) -> Result<ChunkRead<'a>, E> + Sync),
         readers: usize,
+        latency: Option<&StoreLatency>,
         chunk_resources: Resources,
     ) -> Result<(), E>
     where
@@ -490,7 +547,7 @@ mod two_step {
     {
         let pooled: Arc<PooledStorage> = Arc::new(SyncToAsyncStorageAdapter::new(
             Arc::clone(reader.storage),
-            IoPoolSpawnBlocking(reader_pool(readers)),
+            IoPoolSpawnBlocking(reader_pool(readers), latency.cloned()),
         ));
         // Hold no more chunks' worth of decoded elements than the fetched bytes limit, judged by
         // the first chunk
@@ -620,8 +677,8 @@ mod two_step {
     type PooledStorage =
         SyncToAsyncStorageAdapter<dyn SyncReadableStorageTraits, IoPoolSpawnBlocking>;
 
-    /// Runs blocking storage requests on a reader pool.
-    struct IoPoolSpawnBlocking(&'static IoPool);
+    /// Runs blocking storage requests on a reader pool, recording how long each takes.
+    struct IoPoolSpawnBlocking(&'static IoPool, Option<StoreLatency>);
 
     impl SyncToAsyncSpawnBlocking for IoPoolSpawnBlocking {
         fn spawn_blocking<F, R>(&self, f: F) -> impl std::future::Future<Output = R> + Send
@@ -629,8 +686,18 @@ mod two_step {
             F: FnOnce() -> R + Send + 'static,
             R: Send + 'static,
         {
-            let pool = self.0;
-            let result = run_spawned(|job| pool.spawn(job), f);
+            let (pool, latency) = (self.0, self.1.clone());
+            let result = run_spawned(
+                |job| pool.spawn(job),
+                move || {
+                    let start = std::time::Instant::now();
+                    let result = f();
+                    if let Some(latency) = latency {
+                        latency.record(start.elapsed());
+                    }
+                    result
+                },
+            );
             async move {
                 result
                     .await
@@ -738,6 +805,7 @@ mod tests {
             retrieve_chunks_into(
                 &codecs,
                 &storage,
+                None,
                 reads,
                 &CodecOptions::default(),
                 &resources,
@@ -786,6 +854,7 @@ mod tests {
         let err = retrieve_chunks_into(
             &array.codecs_bound(),
             &storage,
+            None,
             vec![read],
             &CodecOptions::default(),
             &Resources::default(),
@@ -826,6 +895,7 @@ mod tests {
             retrieve_chunks_into(
                 &array.codecs_bound(),
                 &storage,
+                None,
                 vec![ChunkRead {
                     key: array.chunk_key(chunk)?,
                     shape: array.chunk_shape(chunk)?,
@@ -887,13 +957,28 @@ mod tests {
         Ok(())
     }
 
-    /// A store whose every request takes `delay`, recording the most requests in flight at once.
+    /// A store whose every request takes `delay` (in nanoseconds), recording the most requests in
+    /// flight at once and the requests made from a Rayon worker.
     #[cfg(feature = "async")]
     struct SlowStore {
         inner: Arc<MemoryStore>,
-        delay: Duration,
+        delay: AtomicU64,
         active: std::sync::atomic::AtomicUsize,
         peak: std::sync::atomic::AtomicUsize,
+        on_rayon: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "async")]
+    impl SlowStore {
+        fn new(inner: Arc<MemoryStore>, delay: Duration) -> Self {
+            Self {
+                inner,
+                delay: AtomicU64::new(delay.as_nanos().try_into().unwrap_or(u64::MAX)),
+                active: 0.into(),
+                peak: 0.into(),
+                on_rayon: 0.into(),
+            }
+        }
     }
 
     #[cfg(feature = "async")]
@@ -907,7 +992,10 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             let active = self.active.fetch_add(1, SeqCst) + 1;
             self.peak.fetch_max(active, SeqCst);
-            std::thread::sleep(self.delay);
+            if rayon::current_thread_index().is_some() {
+                self.on_rayon.fetch_add(1, SeqCst);
+            }
+            std::thread::sleep(Duration::from_nanos(self.delay.load(SeqCst)));
             self.active.fetch_sub(1, SeqCst);
             SyncReadableStorageTraits::get_partial_many(self.inner.as_ref(), key, byte_ranges)
         }
@@ -932,12 +1020,7 @@ mod tests {
         let array = builder.build(store.clone(), "/array")?;
         let data: Vec<u16> = (0..512).collect();
         array.store_array_subset(&[0..64, 0..8], &data, &Resources::default())?;
-        let slow = Arc::new(SlowStore {
-            inner: store,
-            delay: Duration::from_millis(20),
-            active: 0.into(),
-            peak: 0.into(),
-        });
+        let slow = Arc::new(SlowStore::new(store, Duration::from_millis(20)));
         let storage: Arc<dyn SyncReadableStorageTraits> = slow.clone();
 
         // One row of each of the 4 subchunks of each of the 4 shards
@@ -976,6 +1059,7 @@ mod tests {
             retrieve_chunks_into(
                 &array.codecs_bound(),
                 &storage,
+                None,
                 reads,
                 &CodecOptions::default(),
                 &resources,
@@ -996,6 +1080,79 @@ mod tests {
         // at once than there are shards (so a shard's subchunk reads overlap) or compute threads
         let peak = slow.peak.load(std::sync::atomic::Ordering::SeqCst);
         assert!(peak > 4, "only {peak} reads were in flight at once");
+        Ok(())
+    }
+
+    /// A read given the latency of a store an earlier read found slow sends no request from a Rayon
+    /// worker, and the latency it records shows when the store has become fast.
+    #[cfg(feature = "async")]
+    #[test]
+    fn retrieve_chunks_into_remembers_a_slow_store() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = Arc::new(MemoryStore::default());
+        let array = ArrayBuilder::new(vec![32, 8], vec![4, 8], data_type::uint16(), 0u16)
+            .build(store.clone(), "/array")?;
+        let data: Vec<u16> = (0..256).collect();
+        array.store_array_subset(&[0..32, 0..8], &data, &Resources::default())?;
+        let slow = Arc::new(SlowStore::new(store, Duration::from_millis(5)));
+        let storage: Arc<dyn SyncReadableStorageTraits> = slow.clone();
+        let threshold = Duration::from_millis(1);
+        let resources = Resources::default()
+            .with_compute_target(2)
+            .with_io_target(8)
+            .with_sync_io_pool_threshold(Some(threshold));
+        let latency = StoreLatency::new();
+        let read_all = || -> Result<(), Box<dyn std::error::Error>> {
+            let mut output = vec![0u8; 256 * 2];
+            let cells = UnsafeCellSlice::new(&mut output);
+            let mut reads = Vec::new();
+            for chunk in 0..8u64 {
+                // SAFETY: the output segments of the chunks are disjoint
+                let view = unsafe {
+                    ArrayBytesFixedDisjointView::new(
+                        cells,
+                        2,
+                        &[256],
+                        ArraySubset::new_with_ranges(&[chunk * 32..(chunk + 1) * 32]),
+                    )?
+                };
+                reads.push(ChunkRead {
+                    key: array.chunk_key(&[chunk, 0])?,
+                    shape: array.chunk_shape(&[chunk, 0])?,
+                    indexer: PlanIndexer::Borrowed(&*ALL),
+                    target: ArrayBytesTarget::from(view),
+                    prepared: None,
+                });
+            }
+            slow.on_rayon.store(0, SeqCst);
+            retrieve_chunks_into(
+                &array.codecs_bound(),
+                &storage,
+                Some(&latency),
+                reads,
+                &CodecOptions::default(),
+                &resources,
+            )?;
+            let output: Vec<u16> = output
+                .chunks_exact(2)
+                .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+                .collect();
+            assert_eq!(output, data);
+            Ok(())
+        };
+
+        // The first read samples the store from a Rayon worker and finds it slow
+        assert!(latency.get().is_none());
+        read_all()?;
+        assert!(slow.on_rayon.load(SeqCst) > 0);
+        assert!(latency.get().is_some_and(|latency| latency >= threshold));
+        // The next one moves every request to the reader pool at once
+        read_all()?;
+        assert_eq!(slow.on_rayon.load(SeqCst), 0);
+        // A store that has become fast is seen to be by the requests on the reader pool
+        slow.delay.store(0, SeqCst);
+        read_all()?;
+        assert!(latency.get().is_some_and(|latency| latency < threshold));
         Ok(())
     }
 
@@ -1040,6 +1197,7 @@ mod tests {
                 retrieve_chunks_into(
                     &array.codecs_bound(),
                     &storage,
+                    None,
                     reads,
                     &CodecOptions::default(),
                     &resources,
