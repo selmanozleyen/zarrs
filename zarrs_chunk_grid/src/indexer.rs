@@ -61,6 +61,30 @@ fn collection_array_subsets<T: Indexer>(indexers: &[T]) -> Option<Vec<&dyn Array
     Some(subsets)
 }
 
+/// Returns `true` if `subsets`, in order, reference every element of an array with `array_shape`
+/// exactly once in C order: bands that span every axis but the first, one after another along it.
+fn bands_cover(subsets: &[&dyn ArraySubsetTraits], array_shape: &[u64]) -> bool {
+    let Some((&extent, rest)) = array_shape.split_first() else {
+        return subsets.iter().filter(|subset| subset.num_elements() > 0).count() == 1;
+    };
+    let mut next = 0;
+    for subset in subsets {
+        if subset.num_elements() == 0 {
+            continue;
+        }
+        let (start, shape) = (subset.start(), subset.shape());
+        if start.len() != array_shape.len()
+            || start[0] != next
+            || start[1..].iter().any(|&start| start != 0)
+            || shape[1..] != *rest
+        {
+            return false;
+        }
+        next += shape[0];
+    }
+    next == extent
+}
+
 /// Validate an array subset shaped indexer against an array with `array_shape`.
 ///
 /// # Errors
@@ -279,6 +303,10 @@ impl<T: Indexer> Indexer for &[T] {
         collection_array_subsets(self)
     }
 
+    fn covers_array(&self, array_shape: &[u64]) -> bool {
+        collection_array_subsets(self).is_some_and(|subsets| bands_cover(&subsets, array_shape))
+    }
+
     fn iter_indices(&self) -> Box<dyn IndexerIterator<Item = ArrayIndices>> {
         let indices = self.iter().map(Indexer::iter_indices).collect::<Vec<_>>();
 
@@ -344,6 +372,10 @@ impl<T: Indexer> Indexer for Vec<T> {
         collection_array_subsets(self)
     }
 
+    fn covers_array(&self, array_shape: &[u64]) -> bool {
+        collection_array_subsets(self).is_some_and(|subsets| bands_cover(&subsets, array_shape))
+    }
+
     fn iter_indices(&self) -> Box<dyn IndexerIterator<Item = ArrayIndices>> {
         self.as_slice().iter_indices()
     }
@@ -387,6 +419,10 @@ impl<T: Indexer, const N: usize> Indexer for [T; N] {
 
     fn as_array_subsets(&self) -> Option<Vec<&dyn ArraySubsetTraits>> {
         collection_array_subsets(self)
+    }
+
+    fn covers_array(&self, array_shape: &[u64]) -> bool {
+        collection_array_subsets(self).is_some_and(|subsets| bands_cover(&subsets, array_shape))
     }
 
     fn iter_indices(&self) -> Box<dyn IndexerIterator<Item = ArrayIndices>> {
@@ -728,6 +764,16 @@ mod tests {
         // Indexers that are not array subsets are conservatively not whole
         let indices: Vec<Vec<u64>> = vec![vec![0], vec![1]];
         assert!(!indices.covers_array(&[2]));
+
+        // A box list covers an array if its boxes are full width bands in order
+        let band = |rows: std::ops::Range<u64>, cols| ArraySubset::new_with_ranges(&[rows, cols]);
+        assert!(vec![whole.clone()].covers_array(&[2, 3]));
+        assert!([band(0..1, 0..3), band(1..2, 0..3)].covers_array(&[2, 3]));
+        assert!([band(0..1, 0..3), band(1..1, 0..3), band(1..2, 0..3)].covers_array(&[2, 3]));
+        assert!(![band(1..2, 0..3), band(0..1, 0..3)].covers_array(&[2, 3]));
+        assert!(![band(0..1, 0..3), band(1..2, 0..2)].covers_array(&[2, 3]));
+        assert!(![band(0..1, 0..3)].covers_array(&[2, 3]));
+        assert!(![band(0..2, 0..3), band(1..2, 0..3)].covers_array(&[2, 3]));
     }
 
     #[test]
