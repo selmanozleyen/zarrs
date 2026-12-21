@@ -261,6 +261,10 @@ where
     }
 }
 
+/// The slow end of how fast a store copies a whole chunk from memory (the page cache): 4 GB/s.
+#[cfg(not(target_arch = "wasm32"))]
+const PAGE_CACHE_BYTES_PER_NS: u64 = 4;
+
 /// The most reader threads of a two-step read.
 const MAX_READERS: usize = 128;
 
@@ -369,14 +373,7 @@ impl ChunkReader<'_> {
         sample: Option<(&ChunkIoProbe, ChunkIoSample)>,
     ) -> Result<(), CodecIoError> {
         if self.fetches_whole(read.indexer.as_indexer(), &read.shape) {
-            let bytes = if let Some((probe, sample)) = sample {
-                let sample = sample.restart();
-                let bytes = self.storage.get(&read.key);
-                probe.end_fetch(sample);
-                bytes
-            } else {
-                self.storage.get(&read.key)
-            }?;
+            let bytes = self.get_whole(&read.key, sample)?;
             return decode_whole(
                 self.codecs,
                 bytes,
@@ -448,6 +445,36 @@ impl ChunkReader<'_> {
             probe.end_measured(sample, io_hint.measured_io_ns());
         }
         result
+    }
+
+    /// Get all of the chunk at `key` with one request. A timed `sample` times the request net of
+    /// moving its bytes at [`PAGE_CACHE_BYTES_PER_NS`], so a large chunk of a fast store is not
+    /// taken for a slow store.
+    fn get_whole(
+        &self,
+        key: &StoreKey,
+        sample: Option<(&ChunkIoProbe, ChunkIoSample)>,
+    ) -> Result<Option<Bytes>, StorageError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((probe, sample)) = sample {
+            let start = std::time::Instant::now();
+            let bytes = self.storage.get(key);
+            let len = bytes
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map_or(0, Bytes::len);
+            let moving = Duration::from_nanos(len as u64 / PAGE_CACHE_BYTES_PER_NS);
+            let net = start.elapsed().saturating_sub(moving);
+            probe.end_measured(
+                sample,
+                Some(u64::try_from(net.as_nanos()).unwrap_or(u64::MAX)),
+            );
+            return bytes;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = sample;
+        self.storage.get(key)
     }
 
     /// Read all of `read`'s chunk with one request and decode its elements, as when the chunk
@@ -1232,6 +1259,72 @@ mod tests {
         slow.delay.store(0, SeqCst);
         assert!(read_all(&untrusted)? > 0);
         assert!(untrusted.get().is_some_and(|latency| latency < threshold));
+        Ok(())
+    }
+
+    /// A whole chunk fetch is timed net of moving its bytes: 0.5 ms for a 4 MiB chunk is a fast
+    /// store, read inline, and 0.5 ms for a small chunk a slow one.
+    #[cfg(feature = "async")]
+    #[test]
+    fn retrieve_chunks_into_times_a_whole_chunk_net_of_its_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        for (rows, inline) in [(4096u64, true), (4, false)] {
+            let store = Arc::new(MemoryStore::default());
+            let array = ArrayBuilder::new(
+                vec![6 * rows, 1024],
+                vec![rows, 1024],
+                data_type::uint8(),
+                0u8,
+            )
+            .build(store.clone(), "/array")?;
+            let data = vec![1u8; usize::try_from(6 * rows * 1024)?];
+            array.store_array_subset(&[0..6 * rows, 0..1024], &data, &Resources::default())?;
+            let slow = Arc::new(SlowStore::new(store, Duration::from_micros(500)));
+            let storage: Arc<dyn SyncReadableStorageTraits> = slow.clone();
+            let resources = Resources::default()
+                .with_compute_target(2)
+                .with_io_target(8)
+                .with_sync_io_pool_threshold(Some(Duration::from_micros(250)));
+            let whole = ArraySubset::new_with_ranges(&[0..rows, 0..1024]);
+            let mut output = vec![0u8; data.len()];
+            let cells = UnsafeCellSlice::new(&mut output);
+            let mut reads = Vec::new();
+            for chunk in 0..6u64 {
+                let len = rows * 1024;
+                // SAFETY: the output segments of the chunks are disjoint
+                let view = unsafe {
+                    ArrayBytesFixedDisjointView::new(
+                        cells,
+                        1,
+                        &[6 * len],
+                        ArraySubset::new_with_ranges(&[chunk * len..(chunk + 1) * len]),
+                    )?
+                };
+                reads.push(ChunkRead {
+                    key: array.chunk_key(&[chunk, 0])?,
+                    shape: array.chunk_shape(&[chunk, 0])?,
+                    indexer: PlanIndexer::Borrowed(&whole),
+                    target: ArrayBytesTarget::from(view),
+                    prepared: None,
+                });
+            }
+            retrieve_chunks_into(
+                &array.codecs_bound(),
+                &storage,
+                reads,
+                &CodecOptions::default(),
+                &resources,
+            )?;
+            assert_eq!(output, data);
+            // Inline, every request is sent from a Rayon worker
+            let pooled = 6 - slow.on_rayon.load(SeqCst);
+            assert_eq!(
+                pooled == 0,
+                inline,
+                "{rows} rows: {pooled} requests on the reader pool"
+            );
+        }
         Ok(())
     }
 
