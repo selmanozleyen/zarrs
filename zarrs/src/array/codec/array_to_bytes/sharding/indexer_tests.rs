@@ -38,10 +38,6 @@ impl Counts {
     fn check(&self, expected: &[u64]) {
         let mut sizes = self.batch_sizes.lock().unwrap().clone();
         sizes.sort_unstable();
-        if std::env::var("DBG_COUNTS").is_ok() {
-            eprintln!("COUNTS {sizes:?} vs {expected:?}");
-            return;
-        }
         assert_eq!(sizes, expected);
         assert_eq!(self.decoders.load(Ordering::SeqCst), expected.len());
     }
@@ -725,12 +721,6 @@ fn sharding_box_list_batches() {
         )
         .unwrap();
         for (boxes, sizes) in box_selections(nested, variable) {
-            if std::env::var("DBG_COUNTS").is_ok() {
-                eprintln!(
-                    "CASE v={variable} n={nested} a={absent} boxes={}",
-                    boxes.len()
-                );
-            }
             let sizes = if absent { vec![] } else { sizes };
             let expected = expected(&fixture, &box_indices(&boxes), absent);
             counts.reset();
@@ -783,24 +773,22 @@ fn sharding_box_list_batches() {
                     .partial_decode(&boxes, &options, &resources)
                     .is_err()
             );
-            if !variable {
-                let len = usize::try_from(boxes.len).unwrap();
-                let (mut output, output_shape, subset) = output_case(len, false);
-                assert!(
-                    decoder
-                        .partial_decode_into(
-                            &boxes,
-                            &mut ArrayBytesTarget::Fixed(fixed_view(
-                                &mut output,
-                                &output_shape,
-                                subset,
-                            )),
-                            &options,
-                            &resources,
-                        )
-                        .is_err()
-                );
-            }
+            let len = usize::try_from(boxes.len).unwrap();
+            let (mut output, output_shape, subset) = output_case(len, false);
+            assert!(
+                decoder
+                    .partial_decode_into(
+                        &boxes,
+                        &mut ArrayBytesTarget::Fixed(fixed_view(
+                            &mut output,
+                            &output_shape,
+                            subset,
+                        )),
+                        &options,
+                        &resources,
+                    )
+                    .is_err()
+            );
         }
         counts.check(&[]);
     }
@@ -842,12 +830,6 @@ async fn async_sharding_box_list_batches() {
         .await
         .unwrap();
         for (boxes, sizes) in box_selections(nested, variable) {
-            if std::env::var("DBG_COUNTS").is_ok() {
-                eprintln!(
-                    "CASE v={variable} n={nested} a={absent} boxes={}",
-                    boxes.len()
-                );
-            }
             let sizes = if absent { vec![] } else { sizes };
             let expected = expected(&fixture, &box_indices(&boxes), absent);
             counts.reset();
@@ -899,4 +881,56 @@ async fn async_sharding_box_list_batches() {
         }
         counts.check(&[]);
     }
+}
+
+/// A box list of optional data, with a missing subchunk, reads as element by element.
+#[test]
+fn sharding_box_list_optional() {
+    let shape = vec![NonZeroU64::new(4).unwrap(); 2];
+    let data_type = data_type::uint8().to_optional();
+    // The first subchunk is all missing, so it is not stored
+    let values: Vec<Option<u8>> = (0..16u8)
+        .map(|i| (![0, 1, 4, 5, 9].contains(&i)).then_some(i))
+        .collect();
+    let codec = ShardingCodecBuilder::new(vec![NonZeroU64::new(2).unwrap(); 2], &data_type)
+        .build_arc()
+        .with_context(
+            data_type.clone(),
+            Some(FillValue::from(None::<u8>)),
+            &CodecSpecificOptions::default(),
+        )
+        .unwrap();
+    let options = CodecOptions::default();
+    let resources = Resources::default();
+    let encoded = codec
+        .encode(
+            Option::<u8>::into_array_bytes(&data_type, values).unwrap(),
+            &shape,
+            &options,
+            resources.compute(),
+        )
+        .unwrap()
+        .into_vec();
+    let decoder = crate::array::codec::test_helpers::bound_a2b_partial_decoder(
+        codec,
+        Arc::new(encoded),
+        &shape,
+        &options,
+        &resources,
+    )
+    .unwrap();
+    let boxes = vec![
+        ArraySubset::new_with_ranges(&[0..2, 1..3]),
+        ArraySubset::new_with_ranges(&[3..4, 0..4]),
+        ArraySubset::new_with_ranges(&[1..2, 0..1]),
+        ArraySubset::new_with_ranges(&[2..3, 1..2]),
+    ];
+    assert_eq!(
+        decoder
+            .partial_decode(&boxes, &options, &resources)
+            .unwrap(),
+        decoder
+            .partial_decode(&box_indices(&boxes), &options, &resources)
+            .unwrap()
+    );
 }
