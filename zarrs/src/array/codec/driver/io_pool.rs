@@ -164,6 +164,12 @@ impl IoPool {
             .map(|_| ())
     }
 
+    /// Run a `'static` blocking job on the pool, without waiting for it.
+    #[cfg(feature = "async")]
+    pub(super) fn spawn(&self, job: Job) {
+        self.enqueue(job);
+    }
+
     fn enqueue(&self, job: Job) {
         let mut state = lock(&self.inner.0);
         state.queue.push_back(job);

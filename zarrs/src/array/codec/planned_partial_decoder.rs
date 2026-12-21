@@ -232,7 +232,7 @@ fn take_decode_many_output(output: DecodeManySlot) -> Result<Vec<ArrayBytes<'sta
 /// Keeping both phases in one task allows the driver to share its per-drive prefetch window and
 /// conditional `if_match` version token across the initial metadata/index fetch and subsequent
 /// subchunk range fetches.
-fn plan_ranged_whole_decode_static(
+pub(crate) fn plan_ranged_whole_decode_static(
     codec: Arc<dyn ArrayToBytesCodecTraits>,
     shape: &[NonZeroU64],
     target: TaskTarget<'static>,
