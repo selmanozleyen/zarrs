@@ -304,55 +304,69 @@ impl Resources {
 ///
 /// A multi-chunk read that can move its requests to a pool of reader threads first times a request
 /// to see if the store is slower than [`Resources::sync_io_pool_threshold`], at the cost of about a
-/// request's time. Given a [`StoreLatency`] that an earlier read found slow within the last
-/// second, a read moves its requests at once. After that, a read times a request again, so a
+/// request's time. Given a [`StoreLatency`] that an earlier read found slow within the time it is
+/// trusted for, a read moves its requests at once. After that, a read times a request again, so a
 /// store that has become fast (say, once its files are in the page cache) is read inline again.
 ///
 /// Used by synchronous reads of many chunks with the `async` feature, not from a Rayon worker.
 /// Keep one per store: clones share the latency.
-#[derive(Debug, Clone, Default)]
-pub struct StoreLatency(Arc<Mutex<Option<(Duration, Instant)>>>);
+#[derive(Debug, Clone)]
+pub struct StoreLatency(Arc<Measured>);
+
+#[derive(Debug)]
+struct Measured {
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "no read times requests on wasm32")
+    )]
+    trusted_for: Duration,
+    latest: Mutex<Option<(Duration, Instant)>>,
+}
+
+impl Default for StoreLatency {
+    fn default() -> Self {
+        Self::trusted_for(Duration::from_secs(1))
+    }
+}
 
 impl StoreLatency {
-    /// How long a measured latency is trusted.
-    #[cfg(not(target_arch = "wasm32"))]
-    const TRUSTED_FOR: Duration = Duration::from_secs(1);
-
-    /// Create a latency yet to be measured.
+    /// Create a latency yet to be measured, trusted for a second after each measurement.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Create a latency yet to be measured, trusted for `trusted_for` after each measurement.
+    #[must_use]
+    pub fn trusted_for(trusted_for: Duration) -> Self {
+        Self(Arc::new(Measured {
+            trusted_for,
+            latest: Mutex::new(None),
+        }))
+    }
+
     /// The latest recorded request latency, if any.
     #[must_use]
     pub fn get(&self) -> Option<Duration> {
-        self.lock().map(|(latency, _)| latency)
+        self.latest().map(|(latency, _)| latency)
     }
 
     /// The latest recorded request latency, if it is still trusted.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trusted(&self) -> Option<Duration> {
-        self.lock()
-            .filter(|(_, at)| at.elapsed() < Self::TRUSTED_FOR)
+        self.latest()
+            .filter(|(_, at)| at.elapsed() < self.0.trusted_for)
             .map(|(latency, _)| latency)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn record(&self, latency: Duration) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((latency, Instant::now()));
+        *self.0.latest.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((latency, Instant::now()));
     }
 
-    /// Make the recorded latency as old as no longer to be trusted.
-    #[cfg(all(test, feature = "async", not(target_arch = "wasm32")))]
-    pub(crate) fn expire(&self) {
-        if let Some((_, at)) = self.0.lock().unwrap().as_mut() {
-            *at -= Self::TRUSTED_FOR;
-        }
-    }
-
-    fn lock(&self) -> Option<(Duration, Instant)> {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn latest(&self) -> Option<(Duration, Instant)> {
+        *self.0.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

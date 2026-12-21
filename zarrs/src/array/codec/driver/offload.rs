@@ -83,6 +83,12 @@ where
     F: FnOnce() -> Result<R, CodecError> + Send + 'static,
     R: Send + 'static,
 {
+    // An offload is counted by the scope of the thread that polls the drive, which is never a
+    // Rayon worker or an I/O pool worker.
+    debug_assert!(
+        rayon::current_thread_index().is_none() && !super::io_pool::IoPool::in_any_pool(),
+        "a compute step was offloaded from a pool worker"
+    );
     let in_scope = OffloadScope::enter_job();
     let result = run_spawned(
         |job| {
