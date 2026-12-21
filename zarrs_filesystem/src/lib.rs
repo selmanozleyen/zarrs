@@ -228,6 +228,7 @@ pub struct FilesystemStoreOptions {
     direct_io: bool,
     file_handle_cache_size: usize,
     write_durability: WriteDurability,
+    read_buffer_pool_size: usize,
 }
 
 impl FilesystemStoreOptions {
@@ -273,6 +274,23 @@ impl FilesystemStoreOptions {
     /// This option has no effect on reads with [`direct_io`](Self::direct_io) enabled.
     pub fn file_handle_cache_size(&mut self, file_handle_cache_size: usize) -> &mut Self {
         self.file_handle_cache_size = file_handle_cache_size;
+        self
+    }
+
+    /// Set the most bytes of read buffers kept for reuse (default: 0, disabled).
+    ///
+    /// If nonzero, the buffer of a read of at least 64 KiB is kept once its bytes are dropped,
+    /// within `read_buffer_pool_size` bytes, and reused by a later read of the same size (rounded
+    /// up to a power of two). When many reads are decoded on threads other than the ones that read
+    /// them, this saves each read from allocating and faulting in a new buffer and each decode
+    /// from freeing a buffer allocated on another thread, which with many threads waits on the
+    /// allocator's locks. Another allocator (e.g. mimalloc) is the application-wide alternative.
+    ///
+    /// The bytes read into a kept buffer are shared with the store, so a decode that would reuse
+    /// the buffer of a value (e.g. to swap byte order in place) copies it instead.
+    /// This option has no effect on reads with [`direct_io`](Self::direct_io) enabled.
+    pub fn read_buffer_pool_size(&mut self, read_buffer_pool_size: usize) -> &mut Self {
+        self.read_buffer_pool_size = read_buffer_pool_size;
         self
     }
 }
@@ -328,7 +346,7 @@ pub(crate) struct StoreInner {
     options: FilesystemStoreOptions,
     handle_cache: Option<HandleCache>,
     flush: FlushState,
-    read_buffers: Arc<ReadBuffers>,
+    read_buffers: Option<Arc<ReadBuffers>>,
 }
 
 /// Alias for [`SyncFilesystemStore`].
@@ -362,13 +380,15 @@ impl SyncFilesystemStore {
     fn from_parts(base_path: PathBuf, options: FilesystemStoreOptions, flush: FlushState) -> Self {
         let handle_cache = NonZeroUsize::new(options.file_handle_cache_size)
             .map(|capacity| Mutex::new(LruCache::new(capacity)));
+        let read_buffers = (options.read_buffer_pool_size > 0)
+            .then(|| ReadBuffers::new(options.read_buffer_pool_size));
         Self {
             inner: Arc::new(StoreInner {
                 base_path,
                 options,
                 handle_cache,
                 flush,
-                read_buffers: ReadBuffers::new(READ_BUFFERS_KEPT_BYTES),
+                read_buffers,
             }),
             sort: false,
         }
@@ -685,12 +705,9 @@ impl SyncFilesystemStore {
     }
 }
 
-/// The most capacity of read buffers a store keeps for reuse.
-const READ_BUFFERS_KEPT_BYTES: usize = 64 << 20;
-
-/// Read `byte_range` of `file` of `file_size` bytes into a buffer of `buffers`.
+/// Read `byte_range` of `file` of `file_size` bytes, into a kept buffer of `buffers` if any.
 fn read_range(
-    buffers: &Arc<ReadBuffers>,
+    buffers: Option<&Arc<ReadBuffers>>,
     file: &RandomAccessFile,
     file_size: u64,
     byte_range: ByteRange,
@@ -702,17 +719,25 @@ fn read_range(
     let length = usize::try_from(range.end - range.start).unwrap();
 
     // Read at position
-    let mut buffer = buffers.take(length);
-    let spare = buffer.spare_capacity_mut();
-    // SAFETY: We're reading into uninitialised memory, which is safe because
-    // read_exact_at will fill all bytes or return an error
-    let slice = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), length) };
-    file.read_exact_at(offset, slice)?;
-    // SAFETY: read_exact_at succeeded, so all bytes are now initialised
-    unsafe {
-        buffer.set_len(length);
+    let read = |buffer: &mut Vec<u8>| -> Result<(), StorageError> {
+        let spare = buffer.spare_capacity_mut();
+        // SAFETY: We're reading into uninitialised memory, which is safe because
+        // read_exact_at will fill all bytes or return an error
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), length) };
+        file.read_exact_at(offset, slice)?;
+        // SAFETY: read_exact_at succeeded, so all bytes are now initialised
+        unsafe {
+            buffer.set_len(length);
+        }
+        Ok(())
+    };
+    if let Some(buffers) = buffers {
+        return buffers.read(length, read);
     }
-    Ok(buffers.share(buffer))
+    let mut buffer = Vec::with_capacity(length);
+    read(&mut buffer)?;
+    Ok(Bytes::from(buffer))
 }
 
 impl SyncReadableStorageTraits for SyncFilesystemStore {
@@ -759,7 +784,14 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         let file_size = handle.size;
 
         let out = byte_ranges
-            .map(|byte_range| read_range(&self.inner.read_buffers, file, file_size, byte_range))
+            .map(|byte_range| {
+                read_range(
+                    self.inner.read_buffers.as_ref(),
+                    file,
+                    file_size,
+                    byte_range,
+                )
+            })
             .collect::<Vec<_>>();
 
         Ok(Some((
@@ -784,7 +816,7 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
             return Ok(None);
         };
         read_range(
-            &self.inner.read_buffers,
+            self.inner.read_buffers.as_ref(),
             &handle.file,
             handle.size,
             byte_range,
@@ -988,6 +1020,35 @@ mod tests {
     use std::error::Error;
 
     use super::*;
+
+    /// Reads through kept buffers return each value's bytes, and without kept buffers a read's
+    /// bytes stay unshared, so a decode can take them back as a `Vec`.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn read_buffer_pool() -> Result<(), Box<dyn Error>> {
+        let path = tempfile::TempDir::new()?;
+        let len = 100_000;
+        for pool_size in [0, 1 << 20] {
+            let mut options = FilesystemStoreOptions::default();
+            options.read_buffer_pool_size(pool_size);
+            let store = SyncFilesystemStore::new_with_options(path.path(), options)?;
+            let keys = [StoreKey::new("a")?, StoreKey::new("b")?];
+            for (byte, key) in (1u8..).zip(&keys) {
+                store.set(key, Bytes::from(vec![byte; len]).into())?;
+            }
+            for _ in 0..3 {
+                for (byte, key) in (1u8..).zip(&keys) {
+                    let bytes = store
+                        .get_partial(key, ByteRange::FromStart(1, Some(len as u64 - 2)))?
+                        .ok_or("missing")?;
+                    assert!(bytes.iter().all(|&b| b == byte));
+                    assert_eq!(bytes.len(), len - 2);
+                    assert_eq!(bytes.try_into_mut().is_ok(), pool_size == 0);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[cfg_attr(miri, ignore)]

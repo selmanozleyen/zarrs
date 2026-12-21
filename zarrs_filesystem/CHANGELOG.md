@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased](https://github.com/zarrs/zarrs/compare/zarrs_filesystem-v0.3.14...HEAD)
 
 ### Added
+- Add `FilesystemStoreOptions::read_buffer_pool_size` (default 0, disabled) to keep the buffers of reads of at least 64 KiB for reuse by later reads of the same size, so reads decoded on other threads neither allocate and fault in new buffers nor free buffers allocated on another thread, which with many threads waits on the allocator's locks
 - Add `WriteDurability` and `FilesystemStoreOptions::write_durability` to configure what a write guarantees after a power failure
   - `None` (default) leaves synchronisation to `flush`, `Ordered` calls `File::sync_data` before returning or renaming into place, and `Durable` also synchronises the directory holding the file after creating, renaming or erasing it, and the parent of each directory created or erased for it
 - Write whole values (`set`, `set_payload`) atomically by default via unique sibling temporary files (`.<name>.<pid>.<counter>.zarrs.tmp`) and `rename`, configured with `FilesystemStoreOptions::write_atomicity`
@@ -23,7 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement `SyncWritableStorageTraits::set_multipart` on `SyncFilesystemStore` (when `direct_io` is disabled), staging parts into `.zarrs.tmp` files with vectored writes, arbitrary offset `patch` (`MultipartPatch::Anywhere`), configured durability, and atomic `rename` on `finish`
 
 ### Changed
-- Reuse read buffers: a buffer read into by `get_partial_many` and `get_partial` is kept for a later read of the same size class (rounded up to a power of two) once its bytes are dropped, up to 64 MiB per store, so concurrent reads decoded on other threads no longer free and fault in large buffers under the allocator's lock
 - Rename `FilesystemStore` to `SyncFilesystemStore` and keep `FilesystemStore` as an alias
 - **Breaking**: Bump `zarrs_storage` to 0.5.0
 - **Breaking**: Bump MSRV to 1.92 (11 December, 2025)
