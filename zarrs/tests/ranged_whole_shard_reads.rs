@@ -1067,6 +1067,33 @@ fn conditional_if_match_concurrent_overwrite_fallback() {
     assert!(store.stats().if_match_calls > 0);
     assert!(store.stats().get_calls > 0);
 
+    // Sync multi-shard retrieve_array_subset, whole and partial shards, inline and (with the
+    // `async` feature) with the shards read on the reader pool
+    let mut expected_all = v2_data.clone();
+    expected_all.extend_from_slice(&v2_data);
+    let straddle = ArraySubset::new_with_ranges(&[16..48, 0..16]);
+    let expected_straddle: Vec<u32> = (16..48)
+        .flat_map(|r| v2_data[(r % 32) * 32..(r % 32) * 32 + 16].to_vec())
+        .collect();
+    let pooled = Resources::default()
+        .with_compute_target(1)
+        .with_sync_io_pool_threshold(Some(std::time::Duration::ZERO));
+    for res in [&res, &pooled] {
+        reset_for_overwrite();
+        let got: Vec<u32> = array
+            .retrieve_array_subset(&array.subset_all(), res)
+            .unwrap();
+        assert_eq!(got, expected_all);
+        assert!(store.stats().if_match_calls > 0);
+        assert!(store.stats().get_calls > 0);
+
+        reset_for_overwrite();
+        let got: Vec<u32> = array.retrieve_array_subset(&straddle, res).unwrap();
+        assert_eq!(got, expected_straddle);
+        assert!(store.stats().if_match_calls > 0);
+        assert!(store.stats().get_calls > 0);
+    }
+
     // Async paths (including OwnedOutput C-order multi-shard and F-order with Rayon offload!)
     #[cfg(feature = "async")]
     futures::executor::block_on(async {

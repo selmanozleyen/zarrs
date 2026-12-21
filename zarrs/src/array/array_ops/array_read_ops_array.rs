@@ -18,9 +18,9 @@ use zarrs_codec::{
 };
 use zarrs_storage::{Bytes, MaybeSend, MaybeSync, ReadHints, StorageError, StoreKey};
 
-use super::super::ArrayIndices;
 use super::super::array_bytes_internal::{FixedDecodeBuffers, merge_chunks};
 use super::super::concurrency::ChunkConcurrency;
+use super::super::{ArrayIndices, unravel_index};
 use super::array_read_ops_common::RetrieveInto;
 #[cfg(feature = "async")]
 use super::array_read_ops_common::{AsyncRetrieveInto, async_retrieve_multi_chunk_fixed_into};
@@ -1452,9 +1452,14 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits + 'static> Array<TStorage> {
         resources: &Resources,
     ) -> Result<(), ArrayError> {
         let array_subset_start = array_subset.start();
-        let chunks: Vec<ArrayIndices> = chunks.indices().into_iter().collect();
+        let (chunks_start, chunks_shape) = (chunks.start(), chunks.shape());
         let read = |index: usize| -> Result<ChunkRead<'_>, ArrayError> {
-            let chunk_indices = &chunks[index];
+            let mut chunk_indices = unravel_index(index as u64, &chunks_shape)
+                .expect("the index of a chunk of `chunks`");
+            for (index, start) in std::iter::zip(&mut chunk_indices, chunks_start.iter()) {
+                *index += start;
+            }
+            let chunk_indices = &chunk_indices;
             let chunk_subset = self.chunk_subset(chunk_indices)?;
             let overlap = chunk_subset.overlap(array_subset)?;
             // SAFETY: chunks represent disjoint array subsets
@@ -1471,7 +1476,7 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits + 'static> Array<TStorage> {
         retrieve_chunks_with(
             &self.codecs_bound(),
             &self.readable_storage()?,
-            chunks.len(),
+            chunks.num_elements_usize(),
             &read,
             options,
             resources,

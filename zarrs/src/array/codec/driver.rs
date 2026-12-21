@@ -1,7 +1,6 @@
 //! Sans-I/O task drivers over synchronous and asynchronous byte handles.
 
 mod budget;
-#[cfg(not(target_arch = "wasm32"))]
 mod chunk_reads;
 mod coalesce;
 #[cfg(not(target_arch = "wasm32"))]
@@ -14,9 +13,7 @@ pub(crate) use wasm_chunk_io::{ChunkIoProbe, ChunkIoSample, ChunkWork, drive_chu
 mod offload;
 mod prefetch;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use chunk_reads::retrieve_chunks_with;
-#[cfg(not(target_arch = "wasm32"))]
 pub use chunk_reads::{ChunkRead, ChunkReadError, PreparedSlot, retrieve_chunks_into};
 
 #[cfg(feature = "async")]
