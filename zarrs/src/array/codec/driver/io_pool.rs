@@ -524,7 +524,7 @@ const PROBE_SLOW: u8 = 2;
 pub(crate) struct ChunkIoProbe {
     state: AtomicU8,
     threshold_ns: u64,
-    /// The latest request latency measured, or `u64::MAX` if none.
+    /// The request latency of the sample that decided the state, or `u64::MAX` if none did.
     measured_ns: AtomicU64,
 }
 
@@ -569,7 +569,7 @@ impl ChunkIoProbe {
         }
     }
 
-    /// The latest request latency measured by a sample that showed the store fast or slow.
+    /// The request latency of the sample that found the store fast or slow, if one did.
     pub(crate) fn measured_ns(&self) -> Option<u64> {
         Some(self.measured_ns.load(Ordering::Relaxed)).filter(|&ns| ns != u64::MAX)
     }
@@ -632,13 +632,13 @@ impl ChunkIoProbe {
         } else {
             return;
         };
-        self.measured_ns.store(elapsed_ns, Ordering::Relaxed);
-        let _ = self.state.compare_exchange(
-            PROBE_UNSAMPLED,
-            state,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        if self
+            .state
+            .compare_exchange(PROBE_UNSAMPLED, state, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.measured_ns.store(elapsed_ns, Ordering::Relaxed);
+        }
     }
 }
 

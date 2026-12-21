@@ -1471,7 +1471,6 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits + 'static> Array<TStorage> {
         retrieve_chunks_with(
             &self.codecs_bound(),
             &self.readable_storage()?,
-            None,
             chunks.len(),
             &read,
             options,

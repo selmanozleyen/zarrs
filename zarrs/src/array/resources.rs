@@ -1,5 +1,7 @@
 //! Resources available to an operation.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use zarrs_codec::ComputeResources;
@@ -46,6 +48,7 @@ const DEFAULT_SYNC_IO_POOL_THRESHOLD: Option<Duration> = None;
 /// - `fetched_bytes_limit`: `Some(268_435_456)` (256 MiB)
 /// - `stream_encode_min_bytes`: `Some(1_048_576)` (1 MiB)
 /// - `sync_io_pool_threshold`: `Some(100 µs)` (`None` on `wasm32`)
+/// - `store_latency`: `None`
 #[derive(Debug, Clone)]
 pub struct Resources {
     compute: ComputeResources,
@@ -55,6 +58,7 @@ pub struct Resources {
     fetched_bytes_limit: Option<usize>,
     stream_encode_min_bytes: Option<u64>,
     sync_io_pool_threshold: Option<Duration>,
+    store_latency: Option<StoreLatency>,
 }
 
 impl Default for Resources {
@@ -78,6 +82,7 @@ impl From<ComputeResources> for Resources {
             fetched_bytes_limit: DEFAULT_FETCHED_BYTES_LIMIT,
             stream_encode_min_bytes: DEFAULT_STREAM_ENCODE_MIN_BYTES,
             sync_io_pool_threshold: DEFAULT_SYNC_IO_POOL_THRESHOLD,
+            store_latency: None,
         }
     }
 }
@@ -274,6 +279,71 @@ impl Resources {
     pub fn with_sync_io_pool_threshold(mut self, threshold: Option<Duration>) -> Self {
         self.sync_io_pool_threshold = threshold;
         self
+    }
+
+    /// Return the caller-kept request latency of the store read, if any (see [`StoreLatency`]).
+    #[must_use]
+    pub fn store_latency(&self) -> Option<&StoreLatency> {
+        self.store_latency.as_ref()
+    }
+
+    /// Set the caller-kept request latency of the store read (see [`StoreLatency`]).
+    pub fn set_store_latency(&mut self, store_latency: Option<StoreLatency>) -> &mut Self {
+        self.store_latency = store_latency;
+        self
+    }
+
+    /// Set the caller-kept request latency of the store read (see [`StoreLatency`]).
+    #[must_use]
+    pub fn with_store_latency(mut self, store_latency: Option<StoreLatency>) -> Self {
+        self.store_latency = store_latency;
+        self
+    }
+}
+
+/// The measured request latency of one store, kept by the caller across reads of it.
+///
+/// A multi-chunk read that can move its requests to a pool of reader threads first times a request
+/// to see if the store is slower than [`Resources::sync_io_pool_threshold`], at the cost of about a
+/// request's time. Given a [`StoreLatency`] that an earlier read found slow, a read moves its
+/// requests at once; one that finds a request on the reader pool faster than the threshold records
+/// that, so a store that has become fast (say, once its files are in the page cache) is timed
+/// again by the next read.
+///
+/// Used by synchronous reads of many chunks with the `async` feature, not from a Rayon worker.
+/// Keep one per store: clones share the latency.
+#[derive(Debug, Clone)]
+pub struct StoreLatency(Arc<AtomicU64>);
+
+impl Default for StoreLatency {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::UNKNOWN)))
+    }
+}
+
+impl StoreLatency {
+    /// Not measured yet (a request this long cannot happen).
+    const UNKNOWN: u64 = u64::MAX;
+
+    /// Create a latency yet to be measured.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The latest recorded request latency, if any.
+    #[must_use]
+    pub fn get(&self) -> Option<Duration> {
+        self.ns().map(Duration::from_nanos)
+    }
+
+    pub(crate) fn ns(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|&ns| ns != Self::UNKNOWN)
+    }
+
+    pub(crate) fn record(&self, latency: Duration) {
+        let ns = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+        self.0.store(ns.min(Self::UNKNOWN - 1), Ordering::Relaxed);
     }
 }
 
