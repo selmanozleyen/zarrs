@@ -1,8 +1,7 @@
 //! Resources available to an operation.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use zarrs_codec::ComputeResources;
 use zarrs_storage::ReadCoalescing;
@@ -305,25 +304,19 @@ impl Resources {
 ///
 /// A multi-chunk read that can move its requests to a pool of reader threads first times a request
 /// to see if the store is slower than [`Resources::sync_io_pool_threshold`], at the cost of about a
-/// request's time. Given a [`StoreLatency`] that an earlier read found slow, a read moves its
-/// requests at once; one that finds a request on the reader pool faster than the threshold, net of
-/// moving its bytes at a gigabyte per second, records that, so a store that has become fast (say,
-/// once its files are in the page cache) is timed again by the next read.
+/// request's time. Given a [`StoreLatency`] that an earlier read found slow within the last
+/// second, a read moves its requests at once. After that, a read times a request again, so a
+/// store that has become fast (say, once its files are in the page cache) is read inline again.
 ///
 /// Used by synchronous reads of many chunks with the `async` feature, not from a Rayon worker.
 /// Keep one per store: clones share the latency.
-#[derive(Debug, Clone)]
-pub struct StoreLatency(Arc<AtomicU64>);
-
-impl Default for StoreLatency {
-    fn default() -> Self {
-        Self(Arc::new(AtomicU64::new(Self::UNKNOWN)))
-    }
-}
+#[derive(Debug, Clone, Default)]
+pub struct StoreLatency(Arc<Mutex<Option<(Duration, Instant)>>>);
 
 impl StoreLatency {
-    /// Not measured yet (a request this long cannot happen).
-    const UNKNOWN: u64 = u64::MAX;
+    /// How long a measured latency is trusted.
+    #[cfg(not(target_arch = "wasm32"))]
+    const TRUSTED_FOR: Duration = Duration::from_secs(1);
 
     /// Create a latency yet to be measured.
     #[must_use]
@@ -334,16 +327,32 @@ impl StoreLatency {
     /// The latest recorded request latency, if any.
     #[must_use]
     pub fn get(&self) -> Option<Duration> {
-        self.ns().map(Duration::from_nanos)
+        self.lock().map(|(latency, _)| latency)
     }
 
-    pub(crate) fn ns(&self) -> Option<u64> {
-        Some(self.0.load(Ordering::Relaxed)).filter(|&ns| ns != Self::UNKNOWN)
+    /// The latest recorded request latency, if it is still trusted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trusted(&self) -> Option<Duration> {
+        self.lock()
+            .filter(|(_, at)| at.elapsed() < Self::TRUSTED_FOR)
+            .map(|(latency, _)| latency)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn record(&self, latency: Duration) {
-        let ns = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
-        self.0.store(ns.min(Self::UNKNOWN - 1), Ordering::Relaxed);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((latency, Instant::now()));
+    }
+
+    /// Make the recorded latency as old as no longer to be trusted.
+    #[cfg(all(test, feature = "async", not(target_arch = "wasm32")))]
+    pub(crate) fn expire(&self) {
+        if let Some((_, at)) = self.0.lock().unwrap().as_mut() {
+            *at -= Self::TRUSTED_FOR;
+        }
+    }
+
+    fn lock(&self) -> Option<(Duration, Instant)> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
