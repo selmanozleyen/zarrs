@@ -65,7 +65,11 @@ fn collection_array_subsets<T: Indexer>(indexers: &[T]) -> Option<Vec<&dyn Array
 /// exactly once in C order: bands that span every axis but the first, one after another along it.
 fn bands_cover(subsets: &[&dyn ArraySubsetTraits], array_shape: &[u64]) -> bool {
     let Some((&extent, rest)) = array_shape.split_first() else {
-        return subsets.iter().filter(|subset| subset.num_elements() > 0).count() == 1;
+        return subsets
+            .iter()
+            .filter(|subset| subset.num_elements() > 0)
+            .count()
+            == 1;
     };
     let mut next = 0;
     for subset in subsets {

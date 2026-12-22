@@ -11,9 +11,7 @@ use zarrs_codec::plan::{
     ByteSource, DecodeRequest, PartialEncodeRequest, PartialEncodeState, PartialWriteMode,
     PlanIndexer, PrepareDecode, TaskTarget, TaskValue,
 };
-use zarrs_codec::{
-    ArrayBytes, ArrayBytesTarget, ArrayToBytesCodecTraits, CodecOptions,
-};
+use zarrs_codec::{ArrayBytes, ArrayBytesTarget, ArrayToBytesCodecTraits, CodecOptions};
 use zarrs_data_type::DataType;
 use zarrs_metadata::ChunkShape;
 use zarrs_storage::StorageError;

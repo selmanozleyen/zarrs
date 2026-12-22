@@ -7,11 +7,11 @@ use futures::{StreamExt, TryStreamExt};
 use inherent::inherent;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::ParallelIterator;
+#[cfg(feature = "async")]
+use zarrs_codec::ArrayToBytesCodecTraits;
 use zarrs_codec::plan::{ByteSource, TaskValue, plan_retrieve_encoded_subchunk};
 #[cfg(feature = "async")]
 use zarrs_codec::plan::{OwnedFixedTarget, OwnedOutput, PlanIndexer};
-#[cfg(feature = "async")]
-use zarrs_codec::ArrayToBytesCodecTraits;
 use zarrs_codec::{
     ArrayBytesTarget, CodecError, CowBytes, EncodedSubchunk, InvalidNumberOfElementsError,
     copy_fill_value_into,
@@ -19,15 +19,15 @@ use zarrs_codec::{
 use zarrs_storage::{Bytes, MaybeSend, MaybeSync, ReadHints, StorageError, StoreKey};
 
 use super::super::ArrayIndices;
-#[cfg(feature = "async")]
-use super::super::unravel_index;
 use super::super::array_bytes_internal::{FixedDecodeBuffers, merge_chunks};
 use super::super::concurrency::ChunkConcurrency;
 #[cfg(feature = "async")]
-use super::array_read_ops_common::{AsyncRetrieveInto, async_retrieve_multi_chunk_fixed_into};
+use super::super::unravel_index;
 use super::array_read_ops_common::RetrieveInto;
 #[cfg(not(feature = "async"))]
 use super::array_read_ops_common::retrieve_multi_chunk_fixed_into;
+#[cfg(feature = "async")]
+use super::array_read_ops_common::{AsyncRetrieveInto, async_retrieve_multi_chunk_fixed_into};
 use super::{
     Array, ArrayError, ArraySubsetTraits, ChunkGrid, CodecOptions, FromArrayBytes, Indexer,
     SyncArrayReadOps, SyncReadableStorageTraits, recommended_codec_concurrency,

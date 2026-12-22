@@ -130,11 +130,11 @@ impl PreparedSlot {
 /// ([`try_get_partial_many`](SyncReadableStorageTraits::try_get_partial_many)), with requests
 /// coalesced as the store hints ([`ReadHints::coalescing`]). Any other chunk is read with requests
 /// coalesced by [`Resources::read_coalescing`] if set: with more chunks than
-/// [`Resources::compute_target`] Rayon threads (and the `async` feature, not from a Rayon worker or
-/// another executor), on one of up to [`Resources::io_target`] reader threads, as many at a time as
-/// fit [`Resources::fetched_bytes_limit`], each of its decodes running single-threaded on Rayon as
-/// its bytes land; otherwise on its Rayon thread, sharing the threads when there are fewer chunks
-/// than threads.
+/// [`Resources::compute_target`] Rayon threads (and the `async` feature, not from a Rayon worker, an
+/// I/O pool worker or another executor), on one of up to [`Resources::io_target`] reader threads,
+/// as many at a time as fit [`Resources::fetched_bytes_limit`], each of its decodes running
+/// single-threaded on Rayon as its bytes land; otherwise on its Rayon thread, sharing the threads
+/// when there are fewer chunks than threads.
 ///
 /// A chunk that changes between the requests of its read (a store with conditional reads reports
 /// [`StorageError::PreconditionFailed`]) is read again whole.
@@ -983,8 +983,8 @@ mod tests {
     use super::*;
     use crate::array::{ArrayBuilder, ArrayBytesFixedDisjointView, ArraySubset, data_type};
 
-    /// Read box lists and whole chunks of a sharded and an unsharded array, with as many decode
-    /// threads as chunks and fewer (a two-step read, with the `async` feature, of a store that
+    /// Read box lists and whole chunks of a sharded and an unsharded array, with more decode
+    /// threads than chunks and fewer (with the `async` feature, a two-step read of a store that
     /// serves every read without waiting).
     #[test]
     fn retrieve_chunks_into_box_lists() -> Result<(), Box<dyn std::error::Error>> {
@@ -1215,7 +1215,7 @@ mod tests {
         Ok(())
     }
 
-    /// A store whose every request takes `delay` (in nanoseconds), recording the most requests in
+    /// A store whose every request takes `delay`, recording the most requests in
     /// flight at once and the requests made from a Rayon worker.
     ///
     /// It serves a read that does not wait of the keys of `serves`, if set, from a Rayon worker,
@@ -1223,11 +1223,10 @@ mod tests {
     #[cfg(feature = "async")]
     struct SlowStore {
         inner: Arc<MemoryStore>,
-        delay: std::sync::atomic::AtomicU64,
+        delay: Duration,
         active: std::sync::atomic::AtomicUsize,
         peak: std::sync::atomic::AtomicUsize,
         on_rayon: std::sync::atomic::AtomicUsize,
-        ranges: std::sync::atomic::AtomicUsize,
         coalescing: Mutex<Option<zarrs_storage::ReadCoalescing>>,
         fails: Mutex<Option<StoreKey>>,
         serves: Mutex<Option<Vec<StoreKey>>>,
@@ -1243,13 +1242,10 @@ mod tests {
         fn new(inner: Arc<MemoryStore>, delay: Duration) -> Self {
             Self {
                 inner,
-                delay: std::sync::atomic::AtomicU64::new(
-                    delay.as_nanos().try_into().unwrap_or(u64::MAX),
-                ),
+                delay,
                 active: 0.into(),
                 peak: 0.into(),
                 on_rayon: 0.into(),
-                ranges: 0.into(),
                 coalescing: Mutex::new(None),
                 fails: Mutex::new(None),
                 serves: Mutex::new(None),
@@ -1274,14 +1270,13 @@ mod tests {
             if rayon::current_thread_index().is_some() {
                 self.on_rayon.fetch_add(1, SeqCst);
             }
-            std::thread::sleep(Duration::from_nanos(self.delay.load(SeqCst)));
+            std::thread::sleep(self.delay);
             self.active.fetch_sub(1, SeqCst);
             self.waited.lock().unwrap().push(key.clone());
             if self.fails.lock().unwrap().as_ref() == Some(key) {
                 return Err(zarrs_storage::StorageError::Other("failed".to_string()));
             }
             let byte_ranges: Vec<_> = byte_ranges.collect();
-            self.ranges.fetch_add(byte_ranges.len(), SeqCst);
             SyncReadableStorageTraits::get_partial_many(
                 self.inner.as_ref(),
                 key,
