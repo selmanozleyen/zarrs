@@ -824,7 +824,8 @@ mod two_step {
     }
 
     /// The bytes a chunk read may fetch, for the fetched bytes limit: its selected elements and a
-    /// coalescing gap after each of its boxes, within the whole chunk.
+    /// coalescing gap after each of its boxes, within the whole chunk. An upper bound: with a wide
+    /// gap, a strided chunk counts as about all of it, so fewer such chunks are in flight at once.
     fn chunk_fetched_bytes(
         reader: &ChunkReader<'_>,
         resources: &Resources,
@@ -1916,15 +1917,17 @@ mod tests {
             .collect();
         // Each shard's index, then its 4 data ranges: 4 requests, or 1 merged
         let (apart, merged) = (2 + 2 * 4, 2 + 2);
-        // (keys served without waiting, blocking hint, requests served and waited)
+        // (keys served without waiting, blocking hint, caller's coalescing, requests served and
+        // waited); the caller's coalescing merges nothing
         let cases = vec![
-            (Some(keys.clone()), true, (apart, 0)),
-            (Some(vec![]), true, (0, merged)),
-            (Some(vec![]), false, (0, apart)),
-            (None, true, (0, apart)),
+            (Some(keys.clone()), true, false, (apart, 0)),
+            (Some(vec![]), true, false, (0, merged)),
+            (Some(vec![]), true, true, (0, apart)),
+            (Some(vec![]), false, false, (0, apart)),
+            (None, true, false, (0, apart)),
         ];
         // Inline (as many decoders as shards) and in two steps (fewer)
-        for ((serves, blocking, expected), threads) in itertools::iproduct!(cases, [2, 1]) {
+        for ((serves, blocking, caller, expected), threads) in itertools::iproduct!(cases, [2, 1]) {
             let slow = Arc::new(SlowStore::new(store.clone(), Duration::ZERO));
             *slow.coalescing.lock().unwrap() = Some(ReadCoalescing::new(0, 1 << 20));
             *slow.blocking_coalescing.lock().unwrap() =
@@ -1958,7 +1961,9 @@ mod tests {
                 &storage,
                 reads,
                 &CodecOptions::default(),
-                &Resources::default().with_compute_target(threads),
+                &Resources::default()
+                    .with_compute_target(threads)
+                    .with_read_coalescing(caller.then(|| ReadCoalescing::new(0, 1 << 20))),
             )?;
             let output: Vec<u16> = output
                 .chunks_exact(2)
@@ -1976,7 +1981,7 @@ mod tests {
             assert_eq!(
                 (served.len(), waited.len()),
                 expected,
-                "{serves:?} {blocking} {threads}"
+                "{serves:?} {blocking} {caller} {threads}"
             );
         }
         Ok(())

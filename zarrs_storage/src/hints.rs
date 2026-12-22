@@ -30,15 +30,21 @@ pub struct ReadHints {
     pub reports_size_on_partial_read: bool,
     /// True if conditional `if_match` reads are supported for multi-request snapshot consistency.
     pub supports_conditional_read: bool,
-    /// Optional range coalescing hint (e.g. 4 KiB / 1 MiB for a local filesystem; `None` in memory).
+    /// Optional range coalescing hint for reads not known to block on data I/O (e.g. 4 KiB / 1 MiB
+    /// for a local filesystem; `None` in memory).
     pub coalescing: Option<ReadCoalescing>,
-    /// Optional range coalescing hint for reads known to block on data I/O: those the store has
-    /// just answered would block ([`TryRead::WouldBlock`](crate::TryRead::WouldBlock) from
-    /// [`try_get_partial_many`](crate::SyncReadableStorageTraits::try_get_partial_many)).
+    /// Optional range coalescing hint for reads known to block on data I/O: those the store
+    /// answered [`TryRead::WouldBlock`](crate::TryRead::WouldBlock) for, from
+    /// [`try_get_partial_many`](crate::SyncReadableStorageTraits::try_get_partial_many).
     ///
-    /// Such a read waits for a device or the network, which costs more than reading the bytes
-    /// between two ranges further apart than [`coalescing`](Self::coalescing) merges (e.g.
-    /// 64 KiB / 1 MiB for a local filesystem). `None` coalesces them as `coalescing` does.
+    /// Such a read waits for the device, which costs more than reading the bytes between two
+    /// ranges further apart than [`coalescing`](Self::coalescing) merges (e.g. 64 KiB / 1 MiB for a
+    /// local filesystem, under its default 128 KiB readahead). `None` coalesces them as
+    /// `coalescing` does; `max_coalesced_bytes == 0` disables coalescing for them.
+    ///
+    /// Only a read that first tries not to wait knows it blocks: zarrs' multi-chunk read
+    /// (`retrieve_chunks_into`). A store that never answers `WouldBlock` (e.g. the filesystem store
+    /// with direct I/O or off Linux) reads as `coalescing` hints.
     pub blocking_coalescing: Option<ReadCoalescing>,
     /// Minimum decoded chunk size (bytes) at which ranged parallel whole-chunk reads are worthwhile.
     ///
