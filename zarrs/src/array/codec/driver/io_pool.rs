@@ -75,7 +75,8 @@ struct PoolState {
 /// Lazily spawned thread pool dedicated strictly to blocking storage I/O calls.
 ///
 /// Worker threads never run nested `IoPool` scopes, and never wait on Rayon work but the decodes
-/// a chunk reader offloads itself (Rayon never waits on a worker), preventing pool starvation or
+/// a chunk reader offloads itself (Rayon never waits on a worker), nor on another pool but a chunk
+/// reader on the requests it spawns onto a pool of their own, preventing pool starvation or
 /// lock-order deadlocks.
 pub(super) struct IoPool {
     id: usize,
@@ -195,6 +196,15 @@ impl IoPool {
         } else {
             self.inner.1.notify_one();
         }
+    }
+
+    /// Run `job` on the pool, without waiting for it.
+    ///
+    /// A panic of `job` is caught, so the worker that runs it carries on.
+    pub(super) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        self.enqueue(Box::new(move || {
+            let _ = catch_unwind(AssertUnwindSafe(job));
+        }));
     }
 
     /// Execute `f` within a scoped borrow window whose spawned jobs are guaranteed to complete
