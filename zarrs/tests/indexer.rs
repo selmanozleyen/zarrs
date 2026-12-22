@@ -408,7 +408,7 @@ async fn async_indexer_array_subsets_fixed() {
 
     let codecs: Vec<(Arc<dyn UnboundArrayToBytesCodecTraits>, bool)> = vec![
         (Arc::new(BytesCodec::little()), true),
-        // The box list reaches the sharding codec, which reads variable-size data element by element
+        // The box list reaches the sharding codec, which plans one decode per subchunk
         (
             ShardingCodecBuilder::new(
                 vec![

@@ -13,6 +13,7 @@ pub(crate) use wasm_chunk_io::{ChunkIoProbe, ChunkIoSample, ChunkWork, drive_chu
 mod offload;
 mod prefetch;
 
+#[cfg(feature = "async")]
 pub(crate) use chunk_reads::retrieve_chunks_with;
 pub use chunk_reads::{ChunkRead, ChunkReadError, PreparedSlot, retrieve_chunks_into};
 

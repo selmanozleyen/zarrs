@@ -10,9 +10,9 @@
 use bytes::BytesMut;
 use thiserror::Error;
 use walkdir::WalkDir;
+use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError};
 #[cfg(target_os = "linux")]
 use zarrs_storage::TryRead;
-use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError};
 use zarrs_storage::{
     Bytes, CowBytes, MaybeBytes, MultipartCapabilities, MultipartPatch, OffsetBytesIterator,
     PartialReadMeta, PartialReadOptions, ReadCoalescing, ReadHints, StorageError, StoreKey,
@@ -34,7 +34,7 @@ use lru::LruCache;
 use multipart::{FilesystemMultipartWriter, MULTIPART_PREFERRED_PART_SIZE};
 use positioned_io::{RandomAccessFile, ReadAt, WriteAt};
 use read_buffers::ReadBuffers;
-use staging::{StagingFile, is_staging_file};
+use staging::{is_staging_file, StagingFile};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(target_os = "linux")]
-use direct_io::{MetadataExt, O_DIRECT, OpenOptionsExt};
+use direct_io::{MetadataExt, OpenOptionsExt, O_DIRECT};
 #[cfg(target_os = "linux")]
 use page_cache::{Open, PageCacheOpens, PageCacheReads};
 

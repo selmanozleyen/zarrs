@@ -14,7 +14,7 @@ use zarrs_storage::{
 fn try_open_direct_io(path: &str) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
 
-    use libc::{O_DIRECT, O_RDONLY, open};
+    use libc::{open, O_DIRECT, O_RDONLY};
 
     let c_path = std::ffi::CString::new(path).unwrap();
     unsafe {
@@ -620,19 +620,15 @@ fn filesystem_atomic_write_and_set_payload() -> Result<(), Box<dyn Error>> {
     // Failed rename (destination is a directory) unlinks the temporary file
     let dir_key: StoreKey = "a/dir_target".try_into()?;
     std::fs::create_dir_all(store.key_to_fspath(&dir_key).join("nested"))?;
-    assert!(
-        store
-            .set(&dir_key, Bytes::from_static(b"fail").into())
-            .is_err()
-    );
+    assert!(store
+        .set(&dir_key, Bytes::from_static(b"fail").into())
+        .is_err());
     assert_eq!(files_on_disk(path.path()), vec!["a/b".to_string()]);
 
     // Root key is rejected cleanly
-    assert!(
-        store
-            .set(&StoreKey::root(), Bytes::from_static(b"root").into())
-            .is_err()
-    );
+    assert!(store
+        .set(&StoreKey::root(), Bytes::from_static(b"root").into())
+        .is_err());
 
     // Stranded .zarrs.tmp files are excluded from list, list_prefix, list_dir, and size()
     let stranded = path.path().join("a/.b.99999.0.zarrs.tmp");
@@ -718,17 +714,13 @@ fn filesystem_atomic_partial_writes() -> Result<(), Box<dyn Error>> {
     // A failed write leaves the value and no staging file
     let dir_key: StoreKey = "partial/dir".try_into()?;
     std::fs::create_dir(store.key_to_fspath(&dir_key))?;
-    assert!(
-        store
-            .set_partial_many(&dir_key, offset_values([(0, b"a"), (1, b"b")]))
-            .is_err()
-    );
+    assert!(store
+        .set_partial_many(&dir_key, offset_values([(0, b"a"), (1, b"b")]))
+        .is_err());
     assert_eq!(store.get(&key)?.unwrap(), Bytes::from_static(b"abcdefgh"));
-    assert!(
-        files_on_disk(&path.path().join("partial"))
-            .iter()
-            .all(|name| !name.ends_with(".zarrs.tmp"))
-    );
+    assert!(files_on_disk(&path.path().join("partial"))
+        .iter()
+        .all(|name| !name.ends_with(".zarrs.tmp")));
     Ok(())
 }
 
@@ -789,11 +781,9 @@ fn filesystem_multipart_staging_file_and_patch_interleaved() -> Result<(), Box<d
     // The staging file is hidden from listing and size, and the old value is intact
     let files = files_on_disk(path.path());
     assert_eq!(files.len(), 2);
-    assert!(
-        files
-            .iter()
-            .any(|file| file.starts_with("a/.b.") && file.ends_with(".zarrs.tmp"))
-    );
+    assert!(files
+        .iter()
+        .any(|file| file.starts_with("a/.b.") && file.ends_with(".zarrs.tmp")));
     assert_eq!(store.list()?, vec![key.clone()]);
     assert_eq!(store.list_prefix(&"a/".try_into()?)?, vec![key.clone()]);
     assert_eq!(

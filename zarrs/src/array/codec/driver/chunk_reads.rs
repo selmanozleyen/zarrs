@@ -636,7 +636,7 @@ mod two_step {
     where
         E: From<ChunkReadError>,
     {
-        let storage: Arc<InlineStorage> = Arc::new(SyncToAsyncStorageAdapter::new(
+        let storage: Arc<ReaderStorage> = Arc::new(SyncToAsyncStorageAdapter::new(
             Arc::clone(reader.storage),
             RequestPoolSpawnBlocking(Arc::new(Permits::new(match resources.io_target() {
                 0 => super::MAX_READERS,
@@ -735,7 +735,8 @@ mod two_step {
         })
     }
 
-    /// Read and decode `chunk` on a decoder of `decode` if none of its reads waits, sending the end.
+    /// Read and decode `chunk` on a decoder of `decode` if none of its reads waits, sending the
+    /// end.
     fn read_on_decoder<'s, 'c: 's>(
         decode: &rayon::Scope<'s>,
         cached: &'s CachedReads<'_>,
@@ -754,12 +755,12 @@ mod two_step {
     }
 
     /// Read and decode `chunk` on this reader thread: its requests run on the request pool, its
-    /// decodes on Rayon, all of which finish before this returns. A chunk that changed between the requests of its
-    /// read is read again whole.
+    /// decodes on Rayon, all of which finish before this returns. A chunk that changed between the
+    /// requests of its read is read again whole.
     fn read_chunk(
         reader: &ChunkReader<'_>,
         chunk: &mut ChunkRead<'_>,
-        storage: &Arc<InlineStorage>,
+        storage: &Arc<ReaderStorage>,
         offload: &Resources,
         resources: &Resources,
     ) -> Result<(), ChunkReadError> {
@@ -807,7 +808,7 @@ mod two_step {
     async fn run(
         reader: &ChunkReader<'_>,
         read: &mut ChunkRead<'_>,
-        storage: &Arc<InlineStorage>,
+        storage: &Arc<ReaderStorage>,
         resources: &Resources,
     ) -> Result<(), CodecIoError> {
         let (key, shape, prepared) = (read.key.clone(), read.shape.clone(), read.prepared);
@@ -887,7 +888,7 @@ mod two_step {
 
     /// A sync store whose requests run on the request pool, so the requests of a chunk's step
     /// run at once.
-    type InlineStorage =
+    type ReaderStorage =
         SyncToAsyncStorageAdapter<dyn SyncReadableStorageTraits, RequestPoolSpawnBlocking>;
 
     /// The threads of the requests of the readers of every two-step read. A request waits for
@@ -982,8 +983,9 @@ mod tests {
     use super::*;
     use crate::array::{ArrayBuilder, ArrayBytesFixedDisjointView, ArraySubset, data_type};
 
-    /// Read box lists and whole chunks of a sharded and an unsharded array, inline (as many decode
-    /// threads as chunks) and, with the `async` feature, on readers (fewer).
+    /// Read box lists and whole chunks of a sharded and an unsharded array, with as many decode
+    /// threads as chunks and fewer (a two-step read, with the `async` feature, of a store that
+    /// serves every read without waiting).
     #[test]
     fn retrieve_chunks_into_box_lists() -> Result<(), Box<dyn std::error::Error>> {
         for (sharded, threads) in itertools::iproduct!([false, true], [2, 4]) {
@@ -1610,8 +1612,8 @@ mod tests {
         Ok(())
     }
 
-    /// Read the 8 chunks (of 4 rows) of a sharded or unsharded array of 32 rows from `storage`, with
-    /// `decoders` decoders, and check them.
+    /// Read the 8 chunks (of 4 rows) of a sharded or unsharded array of 32 rows from `storage`,
+    /// with `decoders` decoders, and check them.
     #[cfg(feature = "async")]
     fn read_eight_chunks(
         array: &crate::array::Array<MemoryStore>,
@@ -1733,11 +1735,47 @@ mod tests {
         Ok(())
     }
 
-    /// A read of the chunks of an array in a filesystem store, just written, so read without
-    /// waiting from the page cache on Linux.
+    /// A read of the chunks of an array in a filesystem store, just written, is served without
+    /// waiting from the page cache where the store serves such reads (on Linux).
     #[cfg(feature = "async")]
     #[test]
     fn retrieve_chunks_into_from_a_filesystem() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::AtomicUsize;
+
+        /// A store that counts the reads it serves without waiting.
+        struct Counting(Arc<dyn SyncReadableStorageTraits>, AtomicUsize);
+        impl SyncReadableStorageTraits for Counting {
+            fn get_partial_many<'a>(
+                &'a self,
+                key: &StoreKey,
+                byte_ranges: ByteRangeIterator<'a>,
+            ) -> Result<SyncMaybeBytesIterator<'a>, StorageError> {
+                self.0.get_partial_many(key, byte_ranges)
+            }
+            fn try_get_partial_many<'a>(
+                &'a self,
+                key: &StoreKey,
+                byte_ranges: ByteRangeIterator<'a>,
+                options: &PartialReadOptions<'_>,
+            ) -> Result<TryRead<Option<(SyncBytesIterator<'a>, PartialReadMeta)>>, StorageError>
+            {
+                let read = self.0.try_get_partial_many(key, byte_ranges, options)?;
+                if matches!(read, TryRead::Ready(_)) {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(read)
+            }
+            fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+                self.0.size_key(key)
+            }
+            fn supports_get_partial(&self) -> bool {
+                true
+            }
+            fn read_hints(&self) -> ReadHints {
+                self.0.read_hints()
+            }
+        }
+
         for sharded in [false, true] {
             let dir = tempfile::tempdir()?;
             let store = Arc::new(zarrs_filesystem::FilesystemStore::new(dir.path())?);
@@ -1748,7 +1786,20 @@ mod tests {
             let array = builder.build(store.clone(), "/array")?;
             let data: Vec<u16> = (0..256).collect();
             array.store_array_subset(&[0..32, 0..8], &data, &Resources::default())?;
-            let storage: Arc<dyn SyncReadableStorageTraits> = store;
+            // Whether the store serves a read of a chunk just written without waiting (on Linux,
+            // unless the file system or kernel cannot tell)
+            let serves = matches!(
+                store.try_get_partial_many(
+                    &array.chunk_key(&[0, 0])?,
+                    Box::new(std::iter::once(
+                        zarrs_storage::byte_range::ByteRange::FromStart(0, Some(1))
+                    )),
+                    &PartialReadOptions::default(),
+                )?,
+                TryRead::Ready(_)
+            );
+            let counting = Arc::new(Counting(store, AtomicUsize::new(0)));
+            let storage: Arc<dyn SyncReadableStorageTraits> = counting.clone();
             let mut output = vec![0u8; 256 * 2];
             let cells = UnsafeCellSlice::new(&mut output);
             let mut reads = Vec::new();
@@ -1784,6 +1835,7 @@ mod tests {
                 .map(|b| u16::from_ne_bytes([b[0], b[1]]))
                 .collect();
             assert_eq!(output, data);
+            assert_eq!(counting.1.load(Ordering::Relaxed) > 0, serves);
         }
         Ok(())
     }
