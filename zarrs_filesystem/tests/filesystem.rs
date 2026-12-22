@@ -54,14 +54,11 @@ fn filesystem() -> Result<(), Box<dyn Error>> {
     assert!(!read_hints.supports_conditional_read);
     assert_eq!(
         read_hints.coalescing,
-        Some(zarrs_storage::ReadCoalescing::new(
-            64 * 1024,
-            16 * 1024 * 1024
-        ))
+        Some(zarrs_storage::ReadCoalescing::new(4 * 1024, 1024 * 1024))
     );
     assert_eq!(
-        read_hints.cached_coalescing,
-        Some(zarrs_storage::ReadCoalescing::new(4 * 1024, 1024 * 1024))
+        read_hints.blocking_coalescing,
+        Some(zarrs_storage::ReadCoalescing::new(64 * 1024, 1024 * 1024))
     );
     assert!(read_hints.ranged_read_min_bytes.is_none());
     // let store = SyncFilesystemStore::new("tests/data/store")?.sorted();

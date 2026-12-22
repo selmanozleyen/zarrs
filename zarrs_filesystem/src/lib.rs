@@ -973,9 +973,9 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         ReadHints::default()
             .with_supports_get_partial(true)
             .with_reports_size_on_partial_read(true)
-            // A read that waits for the device costs more than the bytes between two ranges
-            .with_coalescing(Some(ReadCoalescing::new(64 * 1024, 16 * 1024 * 1024)))
-            .with_cached_coalescing(Some(ReadCoalescing::new(4 * 1024, 1024 * 1024)))
+            .with_coalescing(Some(ReadCoalescing::new(4 * 1024, 1024 * 1024)))
+            // A read that blocks on the device costs more than the bytes between two ranges
+            .with_blocking_coalescing(Some(ReadCoalescing::new(64 * 1024, 1024 * 1024)))
     }
 }
 

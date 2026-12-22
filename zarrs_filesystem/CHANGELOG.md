@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement `SyncWritableStorageTraits::flush` on `SyncFilesystemStore`, synchronising what `WriteDurability::{None,Ordered}` writes leave unsynchronised
   - On Linux, it calls `syncfs` on the filesystem holding the store (1024 × 4 KiB files: 6 ms, vs 1321 ms for `fdatasync` on each file on ext4); elsewhere, it synchronises each file and directory written since the last `flush`
 - Implement `SyncWritableStorageTraits::write_hints` on `SyncFilesystemStore`
-- Implement `SyncReadableStorageTraits::read_hints` on `SyncFilesystemStore` (reporting `total_size` on partial reads), coalescing the byte ranges of a read that may wait up to 64 KiB apart into requests of up to 16 MiB, and those of a read served from the page cache up to 4 KiB apart (up to 1 MiB)
-  - A request that waits for the device costs more than reading the bytes between two ranges 64 KiB apart: a strided read of a cold file is fewer, larger requests
+- Implement `SyncReadableStorageTraits::read_hints` on `SyncFilesystemStore` (coalescing 4 KiB gap / 1 MiB span, reporting `total_size` on partial reads)
+  - A read known to block on the device (on Linux, one that `try_get_partial_many` answered would block) coalesces ranges up to 64 KiB apart (`ReadHints::blocking_coalescing`, still 1 MiB span), as its request costs more than the bytes between them
 - Implement `SyncReadableStorageTraits::get_partial_many_with_meta` on `SyncFilesystemStore` (returning `total_size` with no extra I/O on both normal/handle-cached and direct I/O paths)
 - Implement `SyncReadableStorageTraits::try_get_partial_many` on `SyncFilesystemStore` on Linux (without direct I/O), reading data in the page cache without waiting for data I/O
   - It reads with `preadv2(RWF_NOWAIT)` (Linux 4.14), or `cachestat` (Linux 6.5) then `pread` on a file system that refuses `RWF_NOWAIT` (e.g. the Lustre client)

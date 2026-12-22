@@ -30,18 +30,16 @@ pub struct ReadHints {
     pub reports_size_on_partial_read: bool,
     /// True if conditional `if_match` reads are supported for multi-request snapshot consistency.
     pub supports_conditional_read: bool,
-    /// Optional range coalescing hint for reads that may wait for data I/O (e.g. 64 KiB / 16 MiB
-    /// for a local filesystem or an object store; `None` in memory).
-    ///
-    /// A request that waits for a device or a server costs more than reading the bytes between
-    /// two ranges this close.
+    /// Optional range coalescing hint (e.g. 4 KiB / 1 MiB for a local filesystem; `None` in memory).
     pub coalescing: Option<ReadCoalescing>,
-    /// Optional range coalescing hint for reads served without waiting for data I/O (see
-    /// `SyncReadableStorageTraits::try_get_partial_many`), whose requests cost little, so only close
-    /// ranges are worth merging (e.g. 4 KiB / 1 MiB for a local filesystem).
+    /// Optional range coalescing hint for reads known to block on data I/O: those the store has
+    /// just answered would block ([`TryRead::WouldBlock`](crate::TryRead::WouldBlock) from
+    /// [`try_get_partial_many`](crate::SyncReadableStorageTraits::try_get_partial_many)).
     ///
-    /// `None` coalesces them as [`coalescing`](Self::coalescing) does.
-    pub cached_coalescing: Option<ReadCoalescing>,
+    /// Such a read waits for a device or the network, which costs more than reading the bytes
+    /// between two ranges further apart than [`coalescing`](Self::coalescing) merges (e.g.
+    /// 64 KiB / 1 MiB for a local filesystem). `None` coalesces them as `coalescing` does.
+    pub blocking_coalescing: Option<ReadCoalescing>,
     /// Minimum decoded chunk size (bytes) at which ranged parallel whole-chunk reads are worthwhile.
     ///
     /// `None` disables ranged whole-chunk reads (e.g. `MemoryStore`).
@@ -82,13 +80,13 @@ impl ReadHints {
         self
     }
 
-    /// Set the range coalescing hint for reads served without waiting for data I/O.
+    /// Set the range coalescing hint for reads known to block on data I/O.
     #[must_use]
-    pub const fn with_cached_coalescing(
+    pub const fn with_blocking_coalescing(
         mut self,
-        cached_coalescing: Option<ReadCoalescing>,
+        blocking_coalescing: Option<ReadCoalescing>,
     ) -> Self {
-        self.cached_coalescing = cached_coalescing;
+        self.blocking_coalescing = blocking_coalescing;
         self
     }
 
@@ -268,11 +266,11 @@ mod tests {
             .with_coalescing(Some(coalescing))
             .with_ranged_read_min_bytes(Some(16 * 1024 * 1024))
             .with_prefetch_bytes(Some(64 * 1024))
-            .with_cached_coalescing(Some(ReadCoalescing::new(4096, 1 << 20)));
+            .with_blocking_coalescing(Some(ReadCoalescing::new(64 << 10, 1 << 20)));
         assert!(hints.supports_get_partial);
         assert_eq!(
-            hints.cached_coalescing,
-            Some(ReadCoalescing::new(4096, 1 << 20))
+            hints.blocking_coalescing,
+            Some(ReadCoalescing::new(64 << 10, 1 << 20))
         );
         assert!(hints.reports_size_on_partial_read);
         assert!(hints.supports_conditional_read);

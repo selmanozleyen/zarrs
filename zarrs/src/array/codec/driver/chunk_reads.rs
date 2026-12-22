@@ -128,9 +128,10 @@ impl PreparedSlot {
 /// Each chunk is first read and decoded on a Rayon thread if the store serves all of its reads
 /// without waiting for data I/O
 /// ([`try_get_partial_many`](SyncReadableStorageTraits::try_get_partial_many)), with requests
-/// coalesced as the store hints for such reads ([`ReadHints::cached_coalescing`]). Any other chunk
-/// is read with requests coalesced by [`Resources::read_coalescing`] or the store's hint for reads
-/// that wait ([`ReadHints::coalescing`]): with more chunks than
+/// coalesced as the store hints ([`ReadHints::coalescing`]). Any other chunk is read with
+/// requests coalesced by [`Resources::read_coalescing`] if set, else by the store's hint for
+/// reads that block ([`ReadHints::blocking_coalescing`]) if the store answered that its reads
+/// would block, else by [`ReadHints::coalescing`]: with more chunks than
 /// [`Resources::compute_target`] Rayon threads (and the `async` feature, not from a Rayon worker, an
 /// I/O pool worker or another executor), on one of up to [`Resources::io_target`] reader threads,
 /// as many at a time as fit [`Resources::fetched_bytes_limit`], each of its decodes running
@@ -226,10 +227,12 @@ where
         .concurrent_limit(decoders)
         .try_for_each(|index| -> Result<(), E> {
             let mut chunk = read(index)?;
-            if cached.read(&mut chunk, &chunk_resources)? {
+            let tried = cached.read(&mut chunk, &chunk_resources)?;
+            if tried == Tried::Served {
                 return Ok(());
             }
-            Ok(reader.run(&mut chunk, &chunk_resources)?)
+            let resources = tried.resources(&chunk_resources, reader.read_hints);
+            Ok(reader.run(&mut chunk, &resources)?)
         })
 }
 
@@ -258,48 +261,72 @@ impl<'r> CachedReads<'r> {
 
     /// Read and decode `read` on this thread if the store serves all of its reads without waiting.
     ///
-    /// Returns `false` if it does not, with the chunk unread and its target partly written. A
-    /// decoder prepared by this read is not kept, so the read that waits prepares its own, pinned
-    /// to the version of the chunk it reads.
+    /// If it does not, the chunk is unread and its target partly written. A decoder prepared by
+    /// this read is not kept, so the read that waits prepares its own, pinned to the version of
+    /// the chunk it reads.
     fn read(
         &self,
         read: &mut ChunkRead<'_>,
         resources: &Resources,
-    ) -> Result<bool, ChunkReadError> {
+    ) -> Result<Tried, ChunkReadError> {
         if !self.supported.load(Ordering::Relaxed) {
-            return Ok(false);
+            return Ok(Tried::Unsupported);
         }
-        // Requests that do not wait cost little: coalesced as the store hints for them
-        let hints = self.reader.read_hints;
         let try_reads = Arc::new(TryReads {
             storage: Arc::clone(self.reader.storage),
-            read_hints: hints.with_coalescing(hints.cached_coalescing.or(hints.coalescing)),
+            read_hints: self.reader.read_hints,
             outcome: AtomicU8::new(SERVED),
         });
         let storage: Arc<dyn SyncReadableStorageTraits> = try_reads.clone();
         let reader = ChunkReader {
             storage: &storage,
-            read_hints: try_reads.read_hints,
             ..*self.reader
         };
-        // On this thread, and not as the caller's coalescing, which is for reads that wait
+        // Requests that do not wait cost little: on this thread, coalesced as the store hints,
+        // not as the caller's coalescing, which is for reads that wait
         let resources = resources
             .clone()
             .with_read_coalescing(None)
             .with_sync_io_pool_threshold(None);
         let prepared = read.prepared.filter(|slot| !slot.is_filled());
         let result = reader.run(read, &resources);
-        let outcome = try_reads.outcome.load(Ordering::Relaxed);
-        if outcome == SERVED {
-            return result.map(|()| true);
-        }
-        if outcome == UNSUPPORTED {
-            self.supported.store(false, Ordering::Relaxed);
-        }
+        let tried = match try_reads.outcome.load(Ordering::Relaxed) {
+            SERVED => return result.map(|()| Tried::Served),
+            UNSUPPORTED => {
+                self.supported.store(false, Ordering::Relaxed);
+                Tried::Unsupported
+            }
+            _ => Tried::WouldBlock,
+        };
         if let Some(slot) = prepared {
             slot.clear();
         }
-        Ok(false)
+        Ok(tried)
+    }
+}
+
+/// What a read of a chunk that does not wait found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tried {
+    /// The store served all of its reads.
+    Served,
+    /// The store answered that a read would block, so the chunk's reads wait for data I/O.
+    WouldBlock,
+    /// The store does not serve reads that do not wait: whether the chunk's reads wait is unknown.
+    Unsupported,
+}
+
+impl Tried {
+    /// The resources of the read that waits of a chunk that was not served: its requests
+    /// coalesced by [`ReadHints::blocking_coalescing`] if the store answered they would block,
+    /// unless the caller sets [`Resources::read_coalescing`].
+    fn resources(self, resources: &Resources, hints: ReadHints) -> Resources {
+        match (self, hints.blocking_coalescing) {
+            (Self::WouldBlock, Some(blocking)) if resources.read_coalescing().is_none() => {
+                resources.clone().with_read_coalescing(Some(blocking))
+            }
+            _ => resources.clone(),
+        }
     }
 }
 
@@ -602,7 +629,9 @@ mod two_step {
     use super::super::{
         async_drive_offload, async_drive_prepare_then_offload, spawn_on_rayon, with_offload_scope,
     };
-    use super::{CachedReads, ChunkRead, ChunkReadError, ChunkReader, PlannedRead, decode_whole};
+    use super::{
+        CachedReads, ChunkRead, ChunkReadError, ChunkReader, PlannedRead, Tried, decode_whole,
+    };
     use crate::array::Resources;
     use crate::array::codec::CodecIoError;
     use crate::array::codec::planned_partial_decoder::{
@@ -613,8 +642,8 @@ mod two_step {
     enum Finished<'c> {
         /// A chunk was read from cache on a decode thread (or that failed).
         Cached(std::thread::Result<Result<(), ChunkReadError>>),
-        /// A chunk's reads would wait.
-        WouldWait(Box<ChunkRead<'c>>),
+        /// A chunk's reads wait, as the read that did not wait found.
+        WouldWait(Box<ChunkRead<'c>>, Tried),
         /// A reader read a chunk of these fetched bytes (or that failed).
         Read(u64, std::thread::Result<Result<(), ChunkReadError>>),
     }
@@ -646,12 +675,12 @@ mod two_step {
                 target => target,
             }))),
         ));
-        let offload = resources.clone().with_compute_offload_threshold(Some(0));
-        let fetched_bytes = chunk_fetched_bytes(reader, resources);
+        let waits = waiting_resources(reader, resources);
+        let of = |tried: Tried| &waits[usize::from(tried == Tried::WouldBlock)];
         let limit = resources
             .fetched_bytes_limit()
             .map_or(u64::MAX, |limit| limit as u64);
-        let (storage, offload) = (&storage, &offload);
+        let storage = &storage;
         let (done, finished) = mpsc::channel();
         rayon::in_place_scope(|decode| {
             reader_pool().scope(|io| {
@@ -678,7 +707,7 @@ mod two_step {
                             attempts += 1;
                             read_on_decoder(decode, cached, chunk, resources, done.clone());
                         } else {
-                            waiting.push_back(chunk);
+                            waiting.push_back((chunk, Tried::Unsupported));
                         }
                     }
                     if failed.is_some() || panicked.is_some() {
@@ -686,11 +715,12 @@ mod two_step {
                     }
                     // Read the chunks that wait, on readers
                     while reads < readers
-                        && waiting.front().is_some_and(|chunk| {
-                            reads == 0 || bytes.saturating_add(fetched_bytes(chunk)) <= limit
+                        && waiting.front().is_some_and(|(chunk, tried)| {
+                            reads == 0 || bytes.saturating_add(of(*tried).2(chunk)) <= limit
                         })
                     {
-                        let mut chunk = waiting.pop_front().expect("a chunk waits");
+                        let (mut chunk, tried) = waiting.pop_front().expect("a chunk waits");
+                        let (resources, offload, fetched_bytes) = of(tried);
                         let chunk_bytes = fetched_bytes(&chunk);
                         bytes = bytes.saturating_add(chunk_bytes);
                         reads += 1;
@@ -713,9 +743,9 @@ mod two_step {
                             attempts -= 1;
                             result
                         }
-                        Finished::WouldWait(chunk) => {
+                        Finished::WouldWait(chunk, tried) => {
                             attempts -= 1;
-                            waiting.push_back(*chunk);
+                            waiting.push_back((*chunk, tried));
                             continue;
                         }
                         Finished::Read(chunk_bytes, result) => {
@@ -738,6 +768,20 @@ mod two_step {
         })
     }
 
+    /// The resources, offloading resources and fetched bytes of the reads that wait of chunks not
+    /// known to block (`[0]`) and known to (`[1]`).
+    fn waiting_resources(
+        reader: &ChunkReader<'_>,
+        resources: &Resources,
+    ) -> [(Resources, Resources, impl Fn(&ChunkRead<'_>) -> u64 + use<>); 2] {
+        [Tried::Unsupported, Tried::WouldBlock].map(|tried| {
+            let resources = tried.resources(resources, reader.read_hints);
+            let offload = resources.clone().with_compute_offload_threshold(Some(0));
+            let fetched_bytes = chunk_fetched_bytes(reader, &resources);
+            (resources, offload, fetched_bytes)
+        })
+    }
+
     /// Read and decode `chunk` on a decoder of `decode` if none of its reads waits, sending the
     /// end.
     fn read_on_decoder<'s, 'c: 's>(
@@ -751,7 +795,8 @@ mod two_step {
             let result =
                 std::panic::catch_unwind(AssertUnwindSafe(|| cached.read(&mut chunk, resources)));
             let _ = done.send(match result {
-                Ok(Ok(false)) => Finished::WouldWait(Box::new(chunk)),
+                Ok(Ok(Tried::Served)) => Finished::Cached(Ok(Ok(()))),
+                Ok(Ok(tried)) => Finished::WouldWait(Box::new(chunk), tried),
                 result => Finished::Cached(result.map(|read| read.map(drop))),
             });
         });
@@ -783,7 +828,7 @@ mod two_step {
     fn chunk_fetched_bytes(
         reader: &ChunkReader<'_>,
         resources: &Resources,
-    ) -> impl Fn(&ChunkRead<'_>) -> u64 {
+    ) -> impl Fn(&ChunkRead<'_>) -> u64 + use<> {
         let elem_size = fixed_decoded_elem_size(reader.codecs.data_type()).unwrap_or(1);
         let gap = effective_read_coalescing(resources, reader.read_hints.coalescing)
             .map_or(0, |coalescing| coalescing.max_gap);
@@ -1231,7 +1276,7 @@ mod tests {
         peak: std::sync::atomic::AtomicUsize,
         on_rayon: std::sync::atomic::AtomicUsize,
         coalescing: Mutex<Option<zarrs_storage::ReadCoalescing>>,
-        cached_coalescing: Mutex<Option<zarrs_storage::ReadCoalescing>>,
+        blocking_coalescing: Mutex<Option<zarrs_storage::ReadCoalescing>>,
         /// The byte ranges of each read that waits and each read served without waiting.
         ranges: Mutex<(Vec<usize>, Vec<usize>)>,
         fails: Mutex<Option<StoreKey>>,
@@ -1253,7 +1298,7 @@ mod tests {
                 peak: 0.into(),
                 on_rayon: 0.into(),
                 coalescing: Mutex::new(None),
-                cached_coalescing: Mutex::new(None),
+                blocking_coalescing: Mutex::new(None),
                 ranges: Mutex::default(),
                 fails: Mutex::new(None),
                 serves: Mutex::new(None),
@@ -1326,7 +1371,7 @@ mod tests {
             ReadHints::default()
                 .with_supports_get_partial(true)
                 .with_coalescing(*self.coalescing.lock().unwrap())
-                .with_cached_coalescing(*self.cached_coalescing.lock().unwrap())
+                .with_blocking_coalescing(*self.blocking_coalescing.lock().unwrap())
         }
 
         fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, zarrs_storage::StorageError> {
@@ -1848,8 +1893,9 @@ mod tests {
         Ok(())
     }
 
-    /// A read served without waiting coalesces its byte ranges as the store hints for such reads,
-    /// and a read that waits as it hints for reads that wait.
+    /// A read that does not wait, and one that waits without knowing it would block, coalesce
+    /// their byte ranges as the store's general hint; a read the store answered would block, as its
+    /// hint for blocking reads, if any.
     #[cfg(feature = "async")]
     #[test]
     fn retrieve_chunks_into_coalesces_as_the_store_hints() -> Result<(), Box<dyn std::error::Error>>
@@ -1861,18 +1907,29 @@ mod tests {
         let array = builder.build(store.clone(), "/array")?;
         let data: Vec<u16> = (0..512).collect();
         array.store_array_subset(&[0..64, 0..8], &data, &Resources::default())?;
+        let keys: Vec<StoreKey> = (0..2)
+            .map(|shard| array.chunk_key(&[shard, 0]))
+            .collect::<Result<_, _>>()?;
         // Row 1 of every other subchunk: byte ranges of 16 bytes, 112 bytes apart
         let boxes: Vec<ArraySubset> = (0..4)
             .map(|i| ArraySubset::new_with_ranges(&[i * 8 + 1..i * 8 + 2, 0..8]))
             .collect();
-        for serves in [true, false] {
+        // Each shard's index, then its 4 data ranges: 4 requests, or 1 merged
+        let (apart, merged) = (2 + 2 * 4, 2 + 2);
+        // (keys served without waiting, blocking hint, requests served and waited)
+        let cases = vec![
+            (Some(keys.clone()), true, (apart, 0)),
+            (Some(vec![]), true, (0, merged)),
+            (Some(vec![]), false, (0, apart)),
+            (None, true, (0, apart)),
+        ];
+        // Inline (as many decoders as shards) and in two steps (fewer)
+        for ((serves, blocking, expected), threads) in itertools::iproduct!(cases, [2, 1]) {
             let slow = Arc::new(SlowStore::new(store.clone(), Duration::ZERO));
-            *slow.coalescing.lock().unwrap() = Some(ReadCoalescing::new(1024, 1 << 20));
-            *slow.cached_coalescing.lock().unwrap() = Some(ReadCoalescing::new(0, 1 << 20));
-            let keys: Vec<StoreKey> = (0..2)
-                .map(|shard| array.chunk_key(&[shard, 0]))
-                .collect::<Result<_, _>>()?;
-            *slow.serves.lock().unwrap() = serves.then(|| keys.clone());
+            *slow.coalescing.lock().unwrap() = Some(ReadCoalescing::new(0, 1 << 20));
+            *slow.blocking_coalescing.lock().unwrap() =
+                blocking.then(|| ReadCoalescing::new(1024, 1 << 20));
+            *slow.serves.lock().unwrap() = serves.clone();
             let storage: Arc<dyn SyncReadableStorageTraits> = slow.clone();
             let mut output = vec![0u8; 2 * 4 * 8 * 2];
             let cells = UnsafeCellSlice::new(&mut output);
@@ -1901,27 +1958,26 @@ mod tests {
                 &storage,
                 reads,
                 &CodecOptions::default(),
-                &Resources::default().with_compute_target(2),
+                &Resources::default().with_compute_target(threads),
             )?;
             let output: Vec<u16> = output
                 .chunks_exact(2)
                 .map(|b| u16::from_ne_bytes([b[0], b[1]]))
                 .collect();
-            let expected: Vec<u16> = (0..2u16)
+            let rows: Vec<u16> = (0..2u16)
                 .flat_map(|shard| {
                     (0..4u16)
                         .flat_map(move |i| (0..8).map(move |c| (shard * 32 + i * 8 + 1) * 8 + c))
                 })
                 .collect();
-            assert_eq!(output, expected);
-            // Each shard: its index, then its 4 data ranges, merged into one request only by a
-            // read that waits
+            assert_eq!(output, rows);
             let (waited, served) = slow.ranges.lock().unwrap().clone();
-            if serves {
-                assert_eq!((served.len(), waited.len()), (2 + 2 * 4, 0), "{served:?}");
-            } else {
-                assert_eq!(waited.len(), 2 + 2, "{waited:?}");
-            }
+            assert!(waited.iter().chain(&served).all(|&ranges| ranges == 1));
+            assert_eq!(
+                (served.len(), waited.len()),
+                expected,
+                "{serves:?} {blocking} {threads}"
+            );
         }
         Ok(())
     }
