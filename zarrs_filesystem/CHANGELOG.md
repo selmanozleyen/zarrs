@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement `SyncWritableStorageTraits::write_hints` on `SyncFilesystemStore`
 - Implement `SyncReadableStorageTraits::read_hints` on `SyncFilesystemStore` (coalescing 4 KiB gap / 1 MiB span, reporting `total_size` on partial reads)
 - Implement `SyncReadableStorageTraits::get_partial_many_with_meta` on `SyncFilesystemStore` (returning `total_size` with no extra I/O on both normal/handle-cached and direct I/O paths)
+- Implement `SyncReadableStorageTraits::try_get_partial_many` on `SyncFilesystemStore` on Linux (without direct I/O), reading data in the page cache without waiting for data I/O
+  - It reads with `preadv2(RWF_NOWAIT)` (Linux 4.14), or `cachestat` (Linux 6.5) then `pread` on a file system that refuses `RWF_NOWAIT` (e.g. the Lustre client)
+  - It reads a file kept open by the file handle cache or, on a local file system (ext4, XFS, Btrfs, F2FS, tmpfs, overlayfs, ZFS), one opened with `openat2(RESOLVE_CACHED)` (Linux 5.12); opening any other file may wait (e.g. on a network file system)
 - Implement `SyncWritableStorageTraits::set_multipart` on `SyncFilesystemStore` (when `direct_io` is disabled), staging parts into `.zarrs.tmp` files with vectored writes, arbitrary offset `patch` (`MultipartPatch::Anywhere`), configured durability, and atomic `rename` on `finish`
 
 ### Changed

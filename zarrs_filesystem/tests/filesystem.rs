@@ -14,7 +14,7 @@ use zarrs_storage::{
 fn try_open_direct_io(path: &str) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
 
-    use libc::{open, O_DIRECT, O_RDONLY};
+    use libc::{O_DIRECT, O_RDONLY, open};
 
     let c_path = std::ffi::CString::new(path).unwrap();
     unsafe {
@@ -320,6 +320,92 @@ fn filesystem_handle_cache() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Whether `path` is on ext4, XFS or Btrfs, where a read of data in the page cache is served.
+fn on_local_disk(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `path` is a C string and `stat` has room for a `statfs`
+        if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `statfs` succeeded
+        #[allow(clippy::cast_sign_loss)]
+        let file_system = unsafe { stat.assume_init() }.f_type as u32;
+        [0xEF53, 0x5846_5342, 0x9123_683E].contains(&file_system)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// A read that does not wait is served from a file whose bytes are in the page cache, on Linux:
+/// one kept open, or one on a local file system.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn filesystem_try_reads() -> Result<(), Box<dyn Error>> {
+    use zarrs_storage::byte_range::ByteRange;
+    use zarrs_storage::{PartialReadOptions, TryRead};
+
+    for (cache_size, direct_io) in [(0, false), (16, false), (16, true)] {
+        let (path, store) = store_with(|o| {
+            o.file_handle_cache_size(cache_size)
+                .direct_io(direct_io && cfg!(target_os = "linux"))
+        })?;
+        let key: StoreKey = "a/b".try_into()?;
+        let data: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+        store.set(&key, Bytes::from(data.clone()).into())?;
+        // `None`: not served; `Some(None)`: missing
+        let try_read = |key: &StoreKey, ranges: Vec<ByteRange>| match store.try_get_partial_many(
+            key,
+            Box::new(ranges.into_iter()),
+            &PartialReadOptions::default(),
+        )? {
+            TryRead::Ready(Some((values, meta))) => {
+                assert_eq!(meta.total_size, Some(20_000));
+                Ok::<_, zarrs_storage::StorageError>(Some(Some(values.collect::<Vec<_>>())))
+            }
+            TryRead::Ready(None) => Ok(Some(None)),
+            TryRead::Unsupported => {
+                assert!(!cfg!(target_os = "linux") || direct_io);
+                Ok(None)
+            }
+            _ => Ok(None),
+        };
+        // Read the file, so its bytes are in the page cache and, with a cache, it is open, and
+        // look up a missing file, so the lookup cache knows it is missing
+        assert_eq!(store.get(&key)?.unwrap(), data);
+        assert!(!path.path().join("a/missing").exists());
+        let served = cfg!(target_os = "linux") && !direct_io && on_local_disk(path.path());
+        let values = try_read(
+            &key,
+            vec![
+                ByteRange::FromStart(10, Some(5000)),
+                ByteRange::Suffix(7),
+                ByteRange::FromStart(20_000, Some(0)),
+                ByteRange::FromStart(19_999, Some(2)),
+            ],
+        )?;
+        assert!(values.is_some() || !served);
+        if let Some(values) = values {
+            let values = values.expect("the key exists");
+            assert_eq!(values[0].as_ref().unwrap(), &data[10..5010]);
+            assert_eq!(values[1].as_ref().unwrap(), &data[20_000 - 7..]);
+            assert!(values[2].as_ref().unwrap().is_empty());
+            // A range past the end is an error of its own, as for any read
+            assert!(values[3].is_err());
+        }
+        let missing: StoreKey = "a/missing".try_into()?;
+        let missing = try_read(&missing, vec![ByteRange::FromStart(0, Some(1))])?;
+        assert!(matches!(missing, Some(None)) || (!served && missing.is_none()));
+    }
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn filesystem_handle_cache_invalidation() -> Result<(), Box<dyn Error>> {
@@ -534,15 +620,19 @@ fn filesystem_atomic_write_and_set_payload() -> Result<(), Box<dyn Error>> {
     // Failed rename (destination is a directory) unlinks the temporary file
     let dir_key: StoreKey = "a/dir_target".try_into()?;
     std::fs::create_dir_all(store.key_to_fspath(&dir_key).join("nested"))?;
-    assert!(store
-        .set(&dir_key, Bytes::from_static(b"fail").into())
-        .is_err());
+    assert!(
+        store
+            .set(&dir_key, Bytes::from_static(b"fail").into())
+            .is_err()
+    );
     assert_eq!(files_on_disk(path.path()), vec!["a/b".to_string()]);
 
     // Root key is rejected cleanly
-    assert!(store
-        .set(&StoreKey::root(), Bytes::from_static(b"root").into())
-        .is_err());
+    assert!(
+        store
+            .set(&StoreKey::root(), Bytes::from_static(b"root").into())
+            .is_err()
+    );
 
     // Stranded .zarrs.tmp files are excluded from list, list_prefix, list_dir, and size()
     let stranded = path.path().join("a/.b.99999.0.zarrs.tmp");
@@ -628,13 +718,17 @@ fn filesystem_atomic_partial_writes() -> Result<(), Box<dyn Error>> {
     // A failed write leaves the value and no staging file
     let dir_key: StoreKey = "partial/dir".try_into()?;
     std::fs::create_dir(store.key_to_fspath(&dir_key))?;
-    assert!(store
-        .set_partial_many(&dir_key, offset_values([(0, b"a"), (1, b"b")]))
-        .is_err());
+    assert!(
+        store
+            .set_partial_many(&dir_key, offset_values([(0, b"a"), (1, b"b")]))
+            .is_err()
+    );
     assert_eq!(store.get(&key)?.unwrap(), Bytes::from_static(b"abcdefgh"));
-    assert!(files_on_disk(&path.path().join("partial"))
-        .iter()
-        .all(|name| !name.ends_with(".zarrs.tmp")));
+    assert!(
+        files_on_disk(&path.path().join("partial"))
+            .iter()
+            .all(|name| !name.ends_with(".zarrs.tmp"))
+    );
     Ok(())
 }
 
@@ -695,9 +789,11 @@ fn filesystem_multipart_staging_file_and_patch_interleaved() -> Result<(), Box<d
     // The staging file is hidden from listing and size, and the old value is intact
     let files = files_on_disk(path.path());
     assert_eq!(files.len(), 2);
-    assert!(files
-        .iter()
-        .any(|file| file.starts_with("a/.b.") && file.ends_with(".zarrs.tmp")));
+    assert!(
+        files
+            .iter()
+            .any(|file| file.starts_with("a/.b.") && file.ends_with(".zarrs.tmp"))
+    );
     assert_eq!(store.list()?, vec![key.clone()]);
     assert_eq!(store.list_prefix(&"a/".try_into()?)?, vec![key.clone()]);
     assert_eq!(
