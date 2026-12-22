@@ -17,7 +17,7 @@ use crate::{
     Bytes, CowBytes, MaybeBytes, OffsetBytesIterator, PartialReadMeta, PartialReadOptions,
     ReadHints, StorageError, StoreKey, StoreKeys, StoreKeysPrefixes, StorePrefix,
     SyncBytesIterator, SyncListableStorageTraits, SyncMaybeBytesIterator,
-    SyncReadableStorageTraits, SyncWritableStorageTraits, WriteHints,
+    SyncReadableStorageTraits, SyncWritableStorageTraits, TryRead, WriteHints,
 };
 
 /// An in-memory store.
@@ -106,6 +106,17 @@ impl SyncReadableStorageTraits for MemoryStore {
                 PartialReadMeta::default().with_total_size(Some(read.total_size)),
             )
         }))
+    }
+
+    fn try_get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: ByteRangeIterator<'a>,
+        options: &PartialReadOptions<'_>,
+    ) -> Result<TryRead<Option<(SyncBytesIterator<'a>, PartialReadMeta)>>, StorageError> {
+        // A read from memory never waits
+        SyncReadableStorageTraits::get_partial_many_with_meta(self, key, byte_ranges, options)
+            .map(TryRead::Ready)
     }
 
     fn get_partial(

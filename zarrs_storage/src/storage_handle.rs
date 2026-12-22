@@ -11,7 +11,7 @@ use super::{
     SyncBytesIterator, SyncListableStorageTraits, SyncMaybeBytesIterator, SyncMultipartWriter,
     SyncReadableStorageTraits, SyncWritableStorageTraits,
 };
-use crate::{OffsetBytesIterator, ReadHints, WriteHints, WritePayload};
+use crate::{OffsetBytesIterator, ReadHints, TryRead, WriteHints, WritePayload};
 
 /// A storage handle.
 ///
@@ -48,6 +48,15 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         options: &PartialReadOptions<'_>,
     ) -> Result<Option<(SyncBytesIterator<'a>, PartialReadMeta)>, StorageError> {
         self.0.get_partial_many_with_meta(key, byte_ranges, options)
+    }
+
+    fn try_get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: ByteRangeIterator<'a>,
+        options: &PartialReadOptions<'_>,
+    ) -> Result<TryRead<Option<(SyncBytesIterator<'a>, PartialReadMeta)>>, StorageError> {
+        self.0.try_get_partial_many(key, byte_ranges, options)
     }
 
     fn get_partial(

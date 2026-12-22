@@ -6,7 +6,7 @@ use super::byte_range::{ByteRange, ByteRangeIterator};
 use super::{
     MaybeBytes, MaybeSend, MaybeSync, OffsetBytesIterator, PartialReadMeta, PartialReadOptions,
     StorageError, StoreKey, StoreKeys, StoreKeysPrefixes, StorePrefix, StorePrefixes,
-    SyncBytesIterator, SyncMaybeBytesIterator,
+    SyncBytesIterator, SyncMaybeBytesIterator, TryRead,
 };
 use crate::{CowBytes, ReadHints, SyncMultipartWriter, WriteHints, WritePayload};
 
@@ -61,6 +61,30 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         Ok(self
             .get_partial_many(key, byte_ranges)?
             .map(|bytes| (bytes, PartialReadMeta::default())))
+    }
+
+    /// Retrieve partial bytes and their metadata as
+    /// [`get_partial_many_with_meta`](Self::get_partial_many_with_meta) does, but only if that
+    /// does not wait for data I/O: the bytes are in memory or the OS page cache.
+    ///
+    /// The read is all or nothing: returns [`TryRead::WouldBlock`], having read nothing, if any byte
+    /// range would wait, or if the store cannot tell for this read (e.g. a conditional read it
+    /// cannot serve). The iterator of a [`TryRead::Ready`] read does no I/O.
+    ///
+    /// The default implementation returns [`TryRead::Unsupported`]: the store never serves a read
+    /// without waiting.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] as [`get_partial_many_with_meta`](Self::get_partial_many_with_meta)
+    /// does.
+    fn try_get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: ByteRangeIterator<'a>,
+        options: &PartialReadOptions<'_>,
+    ) -> Result<TryRead<Option<(SyncBytesIterator<'a>, PartialReadMeta)>>, StorageError> {
+        let _ = (key, byte_ranges, options);
+        Ok(TryRead::Unsupported)
     }
 
     /// Retrieve partial bytes from a single byte range for a store key.

@@ -48,7 +48,7 @@ pub use maybe_send_sync::{MaybeSend, MaybeSync};
 #[cfg(feature = "async")]
 pub use multipart::AsyncMultipartWriter;
 pub use multipart::SyncMultipartWriter;
-pub use partial_read::{ObjectVersion, PartialReadMeta, PartialReadOptions};
+pub use partial_read::{ObjectVersion, PartialReadMeta, PartialReadOptions, TryRead};
 pub use write_payload::WritePayload;
 
 #[cfg(feature = "async")]
