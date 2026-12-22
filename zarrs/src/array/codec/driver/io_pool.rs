@@ -201,6 +201,7 @@ impl IoPool {
     /// Run `job` on the pool, without waiting for it.
     ///
     /// A panic of `job` is caught, so the worker that runs it carries on.
+    #[cfg(feature = "async")]
     pub(super) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         self.enqueue(Box::new(move || {
             let _ = catch_unwind(AssertUnwindSafe(job));

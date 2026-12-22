@@ -193,10 +193,11 @@ where
         options,
     };
 
+    let cached = CachedReads::new(&reader);
+
     // More chunks than decoders: a reader pool and a decode pool. A two-step read blocks on its
     // reads and decodes, so not from a Rayon worker, which may be needed to run them, a reader,
     // or within another executor.
-    let cached = CachedReads::new(&reader);
     #[cfg(all(feature = "async", not(target_arch = "wasm32")))]
     if num_chunks > threads
         && rayon::current_thread_index().is_none()
