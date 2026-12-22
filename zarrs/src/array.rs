@@ -121,7 +121,7 @@ pub use self::element::{Element, ElementError, ElementOwned};
 pub use self::element_order::ElementOrder;
 pub use self::from_array_bytes::FromArrayBytes;
 pub use self::into_array_bytes::IntoArrayBytes;
-pub use self::resources::{Resources, StoreLatency};
+pub use self::resources::Resources;
 pub use self::storage_transformer::{
     StorageTransformerChain, StorageTransformerCreateError, StorageTransformerTraits,
 };

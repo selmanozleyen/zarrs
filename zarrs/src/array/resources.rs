@@ -1,7 +1,6 @@
 //! Resources available to an operation.
 
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zarrs_codec::ComputeResources;
 use zarrs_storage::ReadCoalescing;
@@ -47,7 +46,6 @@ const DEFAULT_SYNC_IO_POOL_THRESHOLD: Option<Duration> = None;
 /// - `fetched_bytes_limit`: `Some(268_435_456)` (256 MiB)
 /// - `stream_encode_min_bytes`: `Some(1_048_576)` (1 MiB)
 /// - `sync_io_pool_threshold`: `Some(100 µs)` (`None` on `wasm32`)
-/// - `store_latency`: `None`
 #[derive(Debug, Clone)]
 pub struct Resources {
     compute: ComputeResources,
@@ -57,7 +55,6 @@ pub struct Resources {
     fetched_bytes_limit: Option<usize>,
     stream_encode_min_bytes: Option<u64>,
     sync_io_pool_threshold: Option<Duration>,
-    store_latency: Option<StoreLatency>,
 }
 
 impl Default for Resources {
@@ -81,7 +78,6 @@ impl From<ComputeResources> for Resources {
             fetched_bytes_limit: DEFAULT_FETCHED_BYTES_LIMIT,
             stream_encode_min_bytes: DEFAULT_STREAM_ENCODE_MIN_BYTES,
             sync_io_pool_threshold: DEFAULT_SYNC_IO_POOL_THRESHOLD,
-            store_latency: None,
         }
     }
 }
@@ -278,96 +274,6 @@ impl Resources {
     pub fn with_sync_io_pool_threshold(mut self, threshold: Option<Duration>) -> Self {
         self.sync_io_pool_threshold = threshold;
         self
-    }
-
-    /// Return the caller-kept request latency of the store read, if any (see [`StoreLatency`]).
-    #[must_use]
-    pub fn store_latency(&self) -> Option<&StoreLatency> {
-        self.store_latency.as_ref()
-    }
-
-    /// Set the caller-kept request latency of the store read (see [`StoreLatency`]).
-    pub fn set_store_latency(&mut self, store_latency: Option<StoreLatency>) -> &mut Self {
-        self.store_latency = store_latency;
-        self
-    }
-
-    /// Set the caller-kept request latency of the store read (see [`StoreLatency`]).
-    #[must_use]
-    pub fn with_store_latency(mut self, store_latency: Option<StoreLatency>) -> Self {
-        self.store_latency = store_latency;
-        self
-    }
-}
-
-/// The measured request latency of one store, kept by the caller across reads of it.
-///
-/// A multi-chunk read that can move its requests to a pool of reader threads first times a request
-/// to see if the store is slower than [`Resources::sync_io_pool_threshold`], at the cost of about a
-/// request's time. Given a [`StoreLatency`] that an earlier read found slow within the time it is
-/// trusted for, a read moves its requests at once. After that, a read times a request again, so a
-/// store that has become fast (say, once its files are in the page cache) is read inline again.
-///
-/// Used by synchronous reads of many chunks with the `async` feature, not from a Rayon worker.
-/// Keep one per store: clones share the latency.
-#[derive(Debug, Clone)]
-pub struct StoreLatency(Arc<Measured>);
-
-#[derive(Debug)]
-struct Measured {
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(dead_code, reason = "no read times requests on wasm32")
-    )]
-    trusted_for: Duration,
-    latest: Mutex<Option<(Duration, Instant)>>,
-}
-
-impl Default for StoreLatency {
-    fn default() -> Self {
-        Self::trusted_for(Duration::from_secs(1))
-    }
-}
-
-impl StoreLatency {
-    /// Create a latency yet to be measured, trusted for a second after each measurement.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create a latency yet to be measured, trusted for `trusted_for` after each measurement.
-    #[must_use]
-    pub fn trusted_for(trusted_for: Duration) -> Self {
-        Self(Arc::new(Measured {
-            trusted_for,
-            latest: Mutex::new(None),
-        }))
-    }
-
-    /// The latest recorded request latency, if any. That of a whole chunk fetch is net of an
-    /// allowance for moving its bytes.
-    #[must_use]
-    pub fn get(&self) -> Option<Duration> {
-        self.latest().map(|(latency, _)| latency)
-    }
-
-    /// The latest recorded request latency, if it is still trusted.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn trusted(&self) -> Option<Duration> {
-        self.latest()
-            .filter(|(_, at)| at.elapsed() < self.0.trusted_for)
-            .map(|(latency, _)| latency)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn record(&self, latency: Duration) {
-        *self.0.latest.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((latency, Instant::now()));
-    }
-
-    fn latest(&self) -> Option<(Duration, Instant)> {
-        *self.0.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

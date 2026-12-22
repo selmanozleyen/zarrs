@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -162,12 +162,6 @@ impl IoPool {
                 }
             })
             .map(|_| ())
-    }
-
-    /// Run a `'static` blocking job on the pool, without waiting for it.
-    #[cfg(feature = "async")]
-    pub(super) fn spawn(&self, job: Job) {
-        self.enqueue(job);
     }
 
     fn enqueue(&self, job: Job) {
@@ -514,12 +508,6 @@ pub(crate) enum ChunkWork<F, P> {
     Pool { job: P, budget_bytes: usize },
 }
 
-/// How fast a timed request is assumed to move its bytes, 4 GB/s, so that a large value read
-/// quickly is not taken for a slow request. A store that moves bytes faster than this (one that
-/// hands out bytes it holds without copying them) can be taken for fast when it is slow, and one
-/// that moves them slower (say, faulting in a fresh buffer) for slow when it is fast.
-const FETCH_ALLOWANCE_BYTES_PER_NS: u64 = 4;
-
 const PROBE_UNSAMPLED: u8 = 0;
 const PROBE_FAST: u8 = 1;
 const PROBE_SLOW: u8 = 2;
@@ -530,8 +518,6 @@ const PROBE_SLOW: u8 = 2;
 pub(crate) struct ChunkIoProbe {
     state: AtomicU8,
     threshold_ns: u64,
-    /// The request latency of the sample that decided the state, or `u64::MAX` if none did.
-    measured_ns: AtomicU64,
 }
 
 impl ChunkIoProbe {
@@ -552,32 +538,12 @@ impl ChunkIoProbe {
             SyncIoDispatch::IoPool => Some(Self {
                 state: AtomicU8::new(PROBE_SLOW),
                 threshold_ns: 0,
-                measured_ns: AtomicU64::new(u64::MAX),
             }),
             SyncIoDispatch::ProbeFirst { threshold_ns } => Some(Self {
                 state: AtomicU8::new(PROBE_UNSAMPLED),
                 threshold_ns,
-                measured_ns: AtomicU64::new(u64::MAX),
             }),
         }
-    }
-
-    /// Find the store slow without sampling it if an earlier read measured a request latency of
-    /// `latency_ns` at or above the threshold.
-    pub(crate) fn assume(&self, latency_ns: u64) {
-        if latency_ns >= self.threshold_ns {
-            let _ = self.state.compare_exchange(
-                PROBE_UNSAMPLED,
-                PROBE_SLOW,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    /// The request latency of the sample that found the store fast or slow, if one did.
-    pub(crate) fn measured_ns(&self) -> Option<u64> {
-        Some(self.measured_ns.load(Ordering::Relaxed)).filter(|&ns| ns != u64::MAX)
     }
 
     /// Start running a chunk inline, or return `None` if the store has been found to be slow and
@@ -602,17 +568,6 @@ impl ChunkIoProbe {
         }
     }
 
-    /// Finish a sample that timed a single storage request of `len` bytes, judged net of moving
-    /// them at [`FETCH_ALLOWANCE_BYTES_PER_NS`].
-    #[inline]
-    pub(crate) fn end_fetch_bytes(&self, sample: ChunkIoSample, len: usize) {
-        if let ChunkIoSample(Some(start)) = sample {
-            let moving = Duration::from_nanos(len as u64 / FETCH_ALLOWANCE_BYTES_PER_NS);
-            let net = start.elapsed().saturating_sub(moving);
-            self.record_ns(u64::try_from(net.as_nanos()).unwrap_or(u64::MAX), true);
-        }
-    }
-
     /// Finish a sample that timed a whole chunk retrieval.
     ///
     /// Its time bounds the chunk's request latency from above, so it can show the store is fast but
@@ -624,24 +579,9 @@ impl ChunkIoProbe {
         }
     }
 
-    /// Finish a sample that timed a chunk retrieval whose first storage request took `io_ns`, if
-    /// measured: the request's latency can show the store is slow as well as fast.
-    #[inline]
-    pub(crate) fn end_measured(&self, sample: ChunkIoSample, io_ns: Option<u64>) {
-        match (sample, io_ns) {
-            (ChunkIoSample(Some(_)), Some(io_ns)) => self.record_ns(io_ns, true),
-            _ => self.end_run(sample),
-        }
-    }
-
     #[cold]
     fn record(&self, start: std::time::Instant, may_be_slow: bool) {
         let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.record_ns(elapsed_ns, may_be_slow);
-    }
-
-    #[cold]
-    fn record_ns(&self, elapsed_ns: u64, may_be_slow: bool) {
         let state = if elapsed_ns < self.threshold_ns {
             PROBE_FAST
         } else if may_be_slow {
@@ -649,13 +589,12 @@ impl ChunkIoProbe {
         } else {
             return;
         };
-        if self
-            .state
-            .compare_exchange(PROBE_UNSAMPLED, state, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            self.measured_ns.store(elapsed_ns, Ordering::Relaxed);
-        }
+        let _ = self.state.compare_exchange(
+            PROBE_UNSAMPLED,
+            state,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 }
 

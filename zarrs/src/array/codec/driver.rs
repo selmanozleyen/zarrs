@@ -19,7 +19,7 @@ pub use chunk_reads::{ChunkRead, ChunkReadError, PreparedSlot, retrieve_chunks_i
 #[cfg(feature = "async")]
 pub use offload::async_drive_offload;
 #[cfg(all(feature = "async", not(target_arch = "wasm32")))]
-pub(crate) use offload::{run_spawned, spawn_on_rayon, with_offload_scope};
+pub(crate) use offload::{spawn_on_rayon, with_offload_scope};
 #[cfg(feature = "async")]
 pub(crate) use offload::{
     async_drive_offload_plain, async_drive_prepare_then_offload, offload_active, should_offload,
@@ -2212,54 +2212,23 @@ where
     H: SyncBytesPartialDecoderTraits + ?Sized,
     F: FnOnce(TaskValue<'static>) -> Result<ControlFlow<R, Task<'a>>, CodecError>,
 {
-    drive_prepare_then_with_io_hint(prepare_task, input, options, resources, None, then)
-}
-
-/// [`drive_prepare_then`], seeded from and recording any measured storage request latency into
-/// `io_hint`.
-pub(crate) fn drive_prepare_then_with_io_hint<'a, R, H, F>(
-    prepare_task: Task<'static>,
-    input: &H,
-    options: &CodecOptions,
-    resources: &Resources,
-    io_hint: Option<&SyncIoHint>,
-    then: F,
-) -> Result<ControlFlow<R, TaskValue<'a>>, CodecIoError>
-where
-    H: SyncBytesPartialDecoderTraits + ?Sized,
-    F: FnOnce(TaskValue<'static>) -> Result<ControlFlow<R, Task<'a>>, CodecError>,
-{
     let hints = input.read_hints();
     let coalescing = effective_read_coalescing(resources, hints.coalescing);
     let mut state = DriveState::new(hints);
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(io_hint) = io_hint {
-        state = io_hint.seed(state);
+    let prepared = drive_root_with_state(
+        prepare_task,
+        input,
+        options,
+        resources,
+        coalescing,
+        &mut state,
+    )?;
+    match then(prepared)? {
+        ControlFlow::Break(early) => Ok(ControlFlow::Break(early)),
+        ControlFlow::Continue(next_task) => Ok(ControlFlow::Continue(drive_root_with_state(
+            next_task, input, options, resources, coalescing, &mut state,
+        )?)),
     }
-    let drive = || -> Result<ControlFlow<R, TaskValue<'a>>, CodecIoError> {
-        let prepared = drive_root_with_state(
-            prepare_task,
-            input,
-            options,
-            resources,
-            coalescing,
-            &mut state,
-        )?;
-        match then(prepared)? {
-            ControlFlow::Break(early) => Ok(ControlFlow::Break(early)),
-            ControlFlow::Continue(next_task) => Ok(ControlFlow::Continue(drive_root_with_state(
-                next_task, input, options, resources, coalescing, &mut state,
-            )?)),
-        }
-    };
-    let result = drive();
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(io_hint) = io_hint {
-        io_hint.record_from(&state);
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = io_hint;
-    result
 }
 
 /// Cached storage request latency hint shared across repeated sync drives of a prepared decoder.
@@ -2270,13 +2239,6 @@ pub(crate) struct SyncIoHint {
 }
 
 impl SyncIoHint {
-    /// The latency of the first storage request of a drive that recorded into this hint.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn measured_io_ns(&self) -> Option<u64> {
-        let ns = self.measured_io_ns.load(Ordering::Relaxed);
-        (ns > 0).then_some(ns)
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     fn seed(&self, state: DriveState) -> DriveState {
         let ns = self.measured_io_ns.load(Ordering::Relaxed);
@@ -4048,8 +4010,6 @@ mod wasm_chunk_io {
         }
 
         pub(crate) fn end_fetch(&self, _sample: ChunkIoSample) {}
-
-        pub(crate) fn end_fetch_bytes(&self, _sample: ChunkIoSample, _len: usize) {}
 
         pub(crate) fn end_run(&self, _sample: ChunkIoSample) {}
     }
