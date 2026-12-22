@@ -30,8 +30,18 @@ pub struct ReadHints {
     pub reports_size_on_partial_read: bool,
     /// True if conditional `if_match` reads are supported for multi-request snapshot consistency.
     pub supports_conditional_read: bool,
-    /// Optional range coalescing hint (e.g. 4 KiB / 16 MiB local FS; 64 KiB / 16 MiB object stores; `None` in memory).
+    /// Optional range coalescing hint for reads that may wait for data I/O (e.g. 64 KiB / 16 MiB
+    /// for a local filesystem or an object store; `None` in memory).
+    ///
+    /// A request that waits for a device or a server costs more than reading the bytes between
+    /// two ranges this close.
     pub coalescing: Option<ReadCoalescing>,
+    /// Optional range coalescing hint for reads served without waiting for data I/O (see
+    /// `SyncReadableStorageTraits::try_get_partial_many`), whose requests cost little, so only close
+    /// ranges are worth merging (e.g. 4 KiB / 1 MiB for a local filesystem).
+    ///
+    /// `None` coalesces them as [`coalescing`](Self::coalescing) does.
+    pub cached_coalescing: Option<ReadCoalescing>,
     /// Minimum decoded chunk size (bytes) at which ranged parallel whole-chunk reads are worthwhile.
     ///
     /// `None` disables ranged whole-chunk reads (e.g. `MemoryStore`).
@@ -69,6 +79,16 @@ impl ReadHints {
     #[must_use]
     pub const fn with_coalescing(mut self, coalescing: Option<ReadCoalescing>) -> Self {
         self.coalescing = coalescing;
+        self
+    }
+
+    /// Set the range coalescing hint for reads served without waiting for data I/O.
+    #[must_use]
+    pub const fn with_cached_coalescing(
+        mut self,
+        cached_coalescing: Option<ReadCoalescing>,
+    ) -> Self {
+        self.cached_coalescing = cached_coalescing;
         self
     }
 
@@ -247,8 +267,13 @@ mod tests {
             .with_supports_conditional_read(true)
             .with_coalescing(Some(coalescing))
             .with_ranged_read_min_bytes(Some(16 * 1024 * 1024))
-            .with_prefetch_bytes(Some(64 * 1024));
+            .with_prefetch_bytes(Some(64 * 1024))
+            .with_cached_coalescing(Some(ReadCoalescing::new(4096, 1 << 20)));
         assert!(hints.supports_get_partial);
+        assert_eq!(
+            hints.cached_coalescing,
+            Some(ReadCoalescing::new(4096, 1 << 20))
+        );
         assert!(hints.reports_size_on_partial_read);
         assert!(hints.supports_conditional_read);
         assert_eq!(hints.coalescing, Some(coalescing));

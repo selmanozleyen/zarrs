@@ -155,7 +155,9 @@ impl Resources {
     ///
     /// The override is for reads that may wait for data I/O. A multi-chunk read (see
     /// [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into)) reads a chunk
-    /// the store serves without waiting with the store's hint, as such requests cost little.
+    /// the store serves without waiting as the store hints for such reads
+    /// ([`ReadHints::cached_coalescing`](zarrs_storage::ReadHints::cached_coalescing)), as their
+    /// requests cost little.
     #[must_use]
     pub fn read_coalescing(&self) -> Option<ReadCoalescing> {
         self.read_coalescing

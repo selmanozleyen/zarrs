@@ -128,8 +128,9 @@ impl PreparedSlot {
 /// Each chunk is first read and decoded on a Rayon thread if the store serves all of its reads
 /// without waiting for data I/O
 /// ([`try_get_partial_many`](SyncReadableStorageTraits::try_get_partial_many)), with requests
-/// coalesced as the store hints ([`ReadHints::coalescing`]). Any other chunk is read with requests
-/// coalesced by [`Resources::read_coalescing`] if set: with more chunks than
+/// coalesced as the store hints for such reads ([`ReadHints::cached_coalescing`]). Any other chunk
+/// is read with requests coalesced by [`Resources::read_coalescing`] or the store's hint for reads
+/// that wait ([`ReadHints::coalescing`]): with more chunks than
 /// [`Resources::compute_target`] Rayon threads (and the `async` feature, not from a Rayon worker, an
 /// I/O pool worker or another executor), on one of up to [`Resources::io_target`] reader threads,
 /// as many at a time as fit [`Resources::fetched_bytes_limit`], each of its decodes running
@@ -268,18 +269,20 @@ impl<'r> CachedReads<'r> {
         if !self.supported.load(Ordering::Relaxed) {
             return Ok(false);
         }
+        // Requests that do not wait cost little: coalesced as the store hints for them
+        let hints = self.reader.read_hints;
         let try_reads = Arc::new(TryReads {
             storage: Arc::clone(self.reader.storage),
-            read_hints: self.reader.read_hints,
+            read_hints: hints.with_coalescing(hints.cached_coalescing.or(hints.coalescing)),
             outcome: AtomicU8::new(SERVED),
         });
         let storage: Arc<dyn SyncReadableStorageTraits> = try_reads.clone();
         let reader = ChunkReader {
             storage: &storage,
+            read_hints: try_reads.read_hints,
             ..*self.reader
         };
-        // Requests that do not wait cost little: on this thread, coalesced only as the store
-        // hints, as the caller's coalescing is for reads that wait
+        // On this thread, and not as the caller's coalescing, which is for reads that wait
         let resources = resources
             .clone()
             .with_read_coalescing(None)
@@ -1228,6 +1231,9 @@ mod tests {
         peak: std::sync::atomic::AtomicUsize,
         on_rayon: std::sync::atomic::AtomicUsize,
         coalescing: Mutex<Option<zarrs_storage::ReadCoalescing>>,
+        cached_coalescing: Mutex<Option<zarrs_storage::ReadCoalescing>>,
+        /// The byte ranges of each read that waits and each read served without waiting.
+        ranges: Mutex<(Vec<usize>, Vec<usize>)>,
         fails: Mutex<Option<StoreKey>>,
         serves: Mutex<Option<Vec<StoreKey>>>,
         /// The reads that do not wait asked for, and those served from a Rayon worker.
@@ -1247,6 +1253,8 @@ mod tests {
                 peak: 0.into(),
                 on_rayon: 0.into(),
                 coalescing: Mutex::new(None),
+                cached_coalescing: Mutex::new(None),
+                ranges: Mutex::default(),
                 fails: Mutex::new(None),
                 serves: Mutex::new(None),
                 tries: 0.into(),
@@ -1277,6 +1285,7 @@ mod tests {
                 return Err(zarrs_storage::StorageError::Other("failed".to_string()));
             }
             let byte_ranges: Vec<_> = byte_ranges.collect();
+            self.ranges.lock().unwrap().0.push(byte_ranges.len());
             SyncReadableStorageTraits::get_partial_many(
                 self.inner.as_ref(),
                 key,
@@ -1307,13 +1316,17 @@ mod tests {
             if rayon::current_thread_index().is_some() {
                 self.served_on_rayon.fetch_add(1, SeqCst);
             }
-            self.inner.try_get_partial_many(key, byte_ranges, options)
+            let byte_ranges: Vec<_> = byte_ranges.collect();
+            self.ranges.lock().unwrap().1.push(byte_ranges.len());
+            self.inner
+                .try_get_partial_many(key, Box::new(byte_ranges.into_iter()), options)
         }
 
         fn read_hints(&self) -> ReadHints {
             ReadHints::default()
                 .with_supports_get_partial(true)
                 .with_coalescing(*self.coalescing.lock().unwrap())
+                .with_cached_coalescing(*self.cached_coalescing.lock().unwrap())
         }
 
         fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, zarrs_storage::StorageError> {
@@ -1831,6 +1844,84 @@ mod tests {
                 .collect();
             assert_eq!(output, data);
             assert_eq!(counting.1.load(Ordering::Relaxed) > 0, serves);
+        }
+        Ok(())
+    }
+
+    /// A read served without waiting coalesces its byte ranges as the store hints for such reads,
+    /// and a read that waits as it hints for reads that wait.
+    #[cfg(feature = "async")]
+    #[test]
+    fn retrieve_chunks_into_coalesces_as_the_store_hints() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use zarrs_storage::ReadCoalescing;
+        let store = Arc::new(MemoryStore::default());
+        let mut builder = ArrayBuilder::new(vec![64, 8], vec![32, 8], data_type::uint16(), 0u16);
+        builder.subchunk_shape(vec![4, 8]);
+        let array = builder.build(store.clone(), "/array")?;
+        let data: Vec<u16> = (0..512).collect();
+        array.store_array_subset(&[0..64, 0..8], &data, &Resources::default())?;
+        // Row 1 of every other subchunk: byte ranges of 16 bytes, 112 bytes apart
+        let boxes: Vec<ArraySubset> = (0..4)
+            .map(|i| ArraySubset::new_with_ranges(&[i * 8 + 1..i * 8 + 2, 0..8]))
+            .collect();
+        for serves in [true, false] {
+            let slow = Arc::new(SlowStore::new(store.clone(), Duration::ZERO));
+            *slow.coalescing.lock().unwrap() = Some(ReadCoalescing::new(1024, 1 << 20));
+            *slow.cached_coalescing.lock().unwrap() = Some(ReadCoalescing::new(0, 1 << 20));
+            let keys: Vec<StoreKey> = (0..2)
+                .map(|shard| array.chunk_key(&[shard, 0]))
+                .collect::<Result<_, _>>()?;
+            *slow.serves.lock().unwrap() = serves.then(|| keys.clone());
+            let storage: Arc<dyn SyncReadableStorageTraits> = slow.clone();
+            let mut output = vec![0u8; 2 * 4 * 8 * 2];
+            let cells = UnsafeCellSlice::new(&mut output);
+            let mut reads = Vec::new();
+            for (shard, key) in keys.iter().enumerate() {
+                let start = shard as u64 * 32;
+                // SAFETY: the output segments of the shards are disjoint
+                let view = unsafe {
+                    ArrayBytesFixedDisjointView::new(
+                        cells,
+                        2,
+                        &[64],
+                        ArraySubset::new_with_ranges(&[start..start + 32]),
+                    )?
+                };
+                reads.push(ChunkRead {
+                    key: key.clone(),
+                    shape: array.chunk_shape(&[shard as u64, 0])?,
+                    indexer: PlanIndexer::Borrowed(&boxes),
+                    target: ArrayBytesTarget::from(view),
+                    prepared: None,
+                });
+            }
+            retrieve_chunks_into(
+                &array.codecs_bound(),
+                &storage,
+                reads,
+                &CodecOptions::default(),
+                &Resources::default().with_compute_target(2),
+            )?;
+            let output: Vec<u16> = output
+                .chunks_exact(2)
+                .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+                .collect();
+            let expected: Vec<u16> = (0..2u16)
+                .flat_map(|shard| {
+                    (0..4u16)
+                        .flat_map(move |i| (0..8).map(move |c| (shard * 32 + i * 8 + 1) * 8 + c))
+                })
+                .collect();
+            assert_eq!(output, expected);
+            // Each shard: its index, then its 4 data ranges, merged into one request only by a
+            // read that waits
+            let (waited, served) = slow.ranges.lock().unwrap().clone();
+            if serves {
+                assert_eq!((served.len(), waited.len()), (2 + 2 * 4, 0), "{served:?}");
+            } else {
+                assert_eq!(waited.len(), 2 + 2, "{waited:?}");
+            }
         }
         Ok(())
     }
