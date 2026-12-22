@@ -152,6 +152,10 @@ impl Resources {
     /// Nearby byte ranges of the same key are coalesced into one storage request as hinted by
     /// [`ReadHints::coalescing`](zarrs_storage::ReadHints::coalescing), unless overridden here.
     /// Set a [`ReadCoalescing`] with `max_coalesced_bytes == 0` to disable coalescing.
+    ///
+    /// The override is for reads that may wait for data I/O. A multi-chunk read (see
+    /// [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into)) reads a chunk
+    /// the store serves without waiting with the store's hint, as such requests cost little.
     #[must_use]
     pub fn read_coalescing(&self) -> Option<ReadCoalescing> {
         self.read_coalescing
