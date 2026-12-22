@@ -256,7 +256,9 @@ impl<'r> CachedReads<'r> {
 
     /// Read and decode `read` on this thread if the store serves all of its reads without waiting.
     ///
-    /// Returns `false` if it does not, with the chunk unread and its target partly written.
+    /// Returns `false` if it does not, with the chunk unread and its target partly written. A
+    /// decoder prepared by this read is not kept, so the read that waits prepares its own, pinned
+    /// to the version of the chunk it reads.
     fn read(
         &self,
         read: &mut ChunkRead<'_>,
@@ -281,15 +283,19 @@ impl<'r> CachedReads<'r> {
             .clone()
             .with_read_coalescing(None)
             .with_sync_io_pool_threshold(None);
+        let prepared = read.prepared.filter(|slot| !slot.is_filled());
         let result = reader.run(read, &resources);
-        match try_reads.outcome.load(Ordering::Relaxed) {
-            SERVED => result.map(|()| true),
-            UNSUPPORTED => {
-                self.supported.store(false, Ordering::Relaxed);
-                Ok(false)
-            }
-            _ => Ok(false),
+        let outcome = try_reads.outcome.load(Ordering::Relaxed);
+        if outcome == SERVED {
+            return result.map(|()| true);
         }
+        if outcome == UNSUPPORTED {
+            self.supported.store(false, Ordering::Relaxed);
+        }
+        if let Some(slot) = prepared {
+            slot.clear();
+        }
+        Ok(false)
     }
 }
 
@@ -332,13 +338,11 @@ impl SyncReadableStorageTraits for TryReads {
         byte_ranges: ByteRangeIterator<'a>,
         options: &PartialReadOptions<'_>,
     ) -> Result<Option<(SyncBytesIterator<'a>, PartialReadMeta)>, StorageError> {
-        match self
-            .storage
-            .try_get_partial_many(key, byte_ranges, options)?
-        {
-            TryRead::Ready(read) => Ok(read),
-            TryRead::Unsupported => Err(self.not_served(UNSUPPORTED)),
-            // `WouldBlock`, or an answer added later: read with waiting
+        match self.storage.try_get_partial_many(key, byte_ranges, options) {
+            Ok(TryRead::Ready(read)) => Ok(read),
+            Ok(TryRead::Unsupported) => Err(self.not_served(UNSUPPORTED)),
+            // `WouldBlock`, an answer added later, or an error, which the read that waits meets
+            // again if it is not transient
             _ => Err(self.not_served(WOULD_WAIT)),
         }
     }
@@ -579,8 +583,8 @@ mod two_step {
     use std::collections::VecDeque;
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::Ordering;
-    use std::sync::mpsc;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+    use std::task::{Poll, Waker};
 
     use zarrs_codec::plan::{DecodeRequest, PlanIndexer, TaskTarget};
     use zarrs_codec::{ArrayBytesTarget, ArrayCodecTraits};
@@ -633,7 +637,10 @@ mod two_step {
     {
         let storage: Arc<InlineStorage> = Arc::new(SyncToAsyncStorageAdapter::new(
             Arc::clone(reader.storage),
-            RequestPoolSpawnBlocking,
+            RequestPoolSpawnBlocking(Arc::new(Permits::new(match resources.io_target() {
+                0 => super::MAX_READERS,
+                target => target,
+            }))),
         ));
         let offload = resources.clone().with_compute_offload_threshold(Some(0));
         let fetched_bytes = chunk_fetched_bytes(reader, resources);
@@ -745,8 +752,8 @@ mod two_step {
         });
     }
 
-    /// Read and decode `chunk` on this reader thread: its requests run here, its decodes on Rayon,
-    /// all of which finish before this returns. A chunk that changed between the requests of its
+    /// Read and decode `chunk` on this reader thread: its requests run on the request pool, its
+    /// decodes on Rayon, all of which finish before this returns. A chunk that changed between the requests of its
     /// read is read again whole.
     fn read_chunk(
         reader: &ChunkReader<'_>,
@@ -793,7 +800,7 @@ mod two_step {
         }
     }
 
-    /// Read `read` with its requests on this thread and its decodes offloaded to Rayon.
+    /// Read `read` with its requests on the request pool and its decodes offloaded to Rayon.
     ///
     /// Runs in [`with_offload_scope`] on its thread, which waits for every decode offloaded here.
     async fn run(
@@ -889,8 +896,9 @@ mod two_step {
         POOL.get_or_init(|| IoPool::new(super::MAX_READERS))
     }
 
-    /// Runs a blocking storage request on the request pool.
-    struct RequestPoolSpawnBlocking;
+    /// Runs a blocking storage request on the request pool, as many of a read at once as it has
+    /// permits.
+    struct RequestPoolSpawnBlocking(Arc<Permits>);
 
     impl SyncToAsyncSpawnBlocking for RequestPoolSpawnBlocking {
         fn spawn_blocking<F, R>(&self, f: F) -> impl std::future::Future<Output = R> + Send
@@ -898,19 +906,66 @@ mod two_step {
             F: FnOnce() -> R + Send + 'static,
             R: Send + 'static,
         {
-            let (sender, receiver) = futures::channel::oneshot::channel();
-            request_pool().spawn(move || {
-                let _ = sender.send(std::panic::catch_unwind(AssertUnwindSafe(f)));
-            });
+            let permits = Arc::clone(&self.0);
             async move {
+                let _permit = permits.acquire().await;
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                request_pool().spawn(move || {
+                    // A request of a read that has stopped waiting for it is not made
+                    if !sender.is_canceled() {
+                        let _ = sender.send(std::panic::catch_unwind(AssertUnwindSafe(f)));
+                    }
+                });
                 match receiver.await {
                     Ok(Ok(value)) => value,
                     Ok(Err(panic)) => std::panic::resume_unwind(panic),
                     Err(futures::channel::oneshot::Canceled) => {
-                        unreachable!("a request job sends its result")
+                        unreachable!("a request job sends its result while it is awaited")
                     }
                 }
             }
+        }
+    }
+
+    /// The permits of the requests of a read in flight at once.
+    struct Permits {
+        /// The permits left and the tasks waiting for one.
+        state: Mutex<(usize, Vec<Waker>)>,
+    }
+
+    /// A permit of [`Permits`], given back when dropped.
+    struct Permit<'p>(&'p Permits);
+
+    impl Permits {
+        fn new(permits: usize) -> Self {
+            Self {
+                state: Mutex::new((permits.max(1), Vec::new())),
+            }
+        }
+
+        /// Wait for a permit.
+        fn acquire(&self) -> impl std::future::Future<Output = Permit<'_>> {
+            std::future::poll_fn(move |cx| {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.0 > 0 {
+                    state.0 -= 1;
+                    return Poll::Ready(Permit(self));
+                }
+                state.1.push(cx.waker().clone());
+                Poll::Pending
+            })
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            // Wake every waiting task, so one whose wait was dropped cannot keep the permit idle
+            let waiting = {
+                let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.0 += 1;
+                std::mem::take(&mut state.1)
+            };
+            waiting.into_iter().for_each(Waker::wake);
         }
     }
 }
@@ -1404,8 +1459,9 @@ mod tests {
             .collect();
         assert_eq!(output, expected);
         let peak = slow.peak.load(SeqCst);
-        // More than one request of each of the 2 shards
+        // More than one request of each of the 2 shards, and no more than `io_target`
         assert!(peak > 2, "only {peak} requests were in flight at once");
+        assert!(peak <= 8, "{peak} requests were in flight at once");
         Ok(())
     }
 
