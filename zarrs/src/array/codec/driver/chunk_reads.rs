@@ -121,8 +121,8 @@ impl PreparedSlot {
 /// With more chunks than [`Resources::compute_target`] Rayon threads (and the `async` feature, not
 /// from a Rayon worker or another executor), each chunk is read on one of up to
 /// [`Resources::io_target`] reader threads, as many at a time as fit
-/// [`Resources::fetched_bytes_limit`], and each of its decodes runs single-threaded on Rayon as its
-/// bytes land. Otherwise each Rayon thread
+/// [`Resources::fetched_bytes_limit`], with up to [`Resources::io_target`] requests in flight, and
+/// each of its decodes runs single-threaded on Rayon as its bytes land. Otherwise each Rayon thread
 /// reads and decodes chunks inline, sharing the threads when there are fewer chunks than threads.
 ///
 /// A chunk that changes between the requests of its read (a store with conditional reads reports
@@ -432,8 +432,9 @@ fn decode_whole(
 /// The two-step read of many chunks: each chunk on a reader thread, its decodes on Rayon.
 #[cfg(all(feature = "async", not(target_arch = "wasm32")))]
 mod two_step {
-    use std::sync::mpsc;
-    use std::sync::{Arc, OnceLock};
+    use std::panic::AssertUnwindSafe;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+    use std::task::{Poll, Waker};
 
     use zarrs_codec::plan::{DecodeRequest, PlanIndexer, TaskTarget};
     use zarrs_codec::{ArrayBytesTarget, ArrayCodecTraits};
@@ -456,7 +457,8 @@ mod two_step {
 
     /// Read and decode the `num_chunks` chunks made by `read` in two steps. Each chunk is read on
     /// one of `readers` reader threads, as many at a time as fit the fetched bytes limit (but
-    /// for one), and each of its decodes runs single-threaded on Rayon as its bytes land.
+    /// for one), with up to `io_target` requests of the read in flight, and each of its decodes
+    /// runs single-threaded on Rayon as its bytes land.
     pub(super) fn read<'a, E>(
         reader: &ChunkReader<'_>,
         num_chunks: usize,
@@ -469,7 +471,10 @@ mod two_step {
     {
         let storage: Arc<ReaderStorage> = Arc::new(SyncToAsyncStorageAdapter::new(
             Arc::clone(reader.storage),
-            InlineSpawnBlocking,
+            RequestPoolSpawnBlocking(Arc::new(Permits::new(match resources.io_target() {
+                0 => super::MAX_READERS,
+                target => target,
+            }))),
         ));
         let offload = resources.clone().with_compute_offload_threshold(Some(0));
         let fetched_bytes = chunk_fetched_bytes(reader, resources);
@@ -531,8 +536,8 @@ mod two_step {
         })
     }
 
-    /// Read and decode `chunk` on this reader thread: its requests run here, its decodes on Rayon,
-    /// all of which finish before this returns. A chunk that changed between the
+    /// Read and decode `chunk` on this reader thread: its requests run on the request pool, its
+    /// decodes on Rayon, all of which finish before this returns. A chunk that changed between the
     /// requests of its read is read again whole.
     fn read_chunk(
         reader: &ChunkReader<'_>,
@@ -579,7 +584,7 @@ mod two_step {
         }
     }
 
-    /// Read `read` with its requests on this thread and its decodes offloaded to Rayon.
+    /// Read `read` with its requests on the request pool and its decodes offloaded to Rayon.
     ///
     /// Runs in [`with_offload_scope`] on its thread, which waits for every decode offloaded here.
     async fn run(
@@ -663,20 +668,88 @@ mod two_step {
         POOL.get_or_init(|| IoPool::new(super::MAX_READERS))
     }
 
-    /// A sync store whose requests run, as futures, on the thread that polls them.
+    /// A sync store whose requests run on the request pool, so the requests of a chunk's step
+    /// run at once.
     type ReaderStorage =
-        SyncToAsyncStorageAdapter<dyn SyncReadableStorageTraits, InlineSpawnBlocking>;
+        SyncToAsyncStorageAdapter<dyn SyncReadableStorageTraits, RequestPoolSpawnBlocking>;
 
-    /// Runs a blocking storage request on the thread that asks for it: a reader thread.
-    struct InlineSpawnBlocking;
+    /// The threads of the requests of the readers of every two-step read. A request waits for
+    /// nothing but its store, so a reader waiting for its requests cannot starve them.
+    fn request_pool() -> &'static IoPool {
+        static POOL: OnceLock<IoPool> = OnceLock::new();
+        POOL.get_or_init(|| IoPool::new(super::MAX_READERS))
+    }
 
-    impl SyncToAsyncSpawnBlocking for InlineSpawnBlocking {
+    /// Runs a blocking storage request on the request pool, as many of a read at once as it has
+    /// permits.
+    struct RequestPoolSpawnBlocking(Arc<Permits>);
+
+    impl SyncToAsyncSpawnBlocking for RequestPoolSpawnBlocking {
         fn spawn_blocking<F, R>(&self, f: F) -> impl std::future::Future<Output = R> + Send
         where
             F: FnOnce() -> R + Send + 'static,
             R: Send + 'static,
         {
-            std::future::ready(f())
+            let permits = Arc::clone(&self.0);
+            async move {
+                let _permit = permits.acquire().await;
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                request_pool().spawn(move || {
+                    // A request of a read that has stopped waiting for it is not made
+                    if !sender.is_canceled() {
+                        let _ = sender.send(std::panic::catch_unwind(AssertUnwindSafe(f)));
+                    }
+                });
+                match receiver.await {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                    Err(futures::channel::oneshot::Canceled) => {
+                        unreachable!("a request job sends its result while it is awaited")
+                    }
+                }
+            }
+        }
+    }
+
+    /// The permits of the requests of a read in flight at once.
+    struct Permits {
+        /// The permits left and the tasks waiting for one.
+        state: Mutex<(usize, Vec<Waker>)>,
+    }
+
+    /// A permit of [`Permits`], given back when dropped.
+    struct Permit<'p>(&'p Permits);
+
+    impl Permits {
+        fn new(permits: usize) -> Self {
+            Self {
+                state: Mutex::new((permits.max(1), Vec::new())),
+            }
+        }
+
+        /// Wait for a permit.
+        fn acquire(&self) -> impl std::future::Future<Output = Permit<'_>> {
+            std::future::poll_fn(move |cx| {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.0 > 0 {
+                    state.0 -= 1;
+                    return Poll::Ready(Permit(self));
+                }
+                state.1.push(cx.waker().clone());
+                Poll::Pending
+            })
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            // Wake every waiting task, so one whose wait was dropped cannot keep the permit idle
+            let waiting = {
+                let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.0 += 1;
+                std::mem::take(&mut state.1)
+            };
+            waiting.into_iter().for_each(Waker::wake);
         }
     }
 }
@@ -931,6 +1004,7 @@ mod tests {
         delay: Duration,
         active: std::sync::atomic::AtomicUsize,
         peak: std::sync::atomic::AtomicUsize,
+        coalescing: Mutex<Option<zarrs_storage::ReadCoalescing>>,
         fails: Mutex<Option<StoreKey>>,
     }
 
@@ -942,6 +1016,7 @@ mod tests {
                 delay,
                 active: 0.into(),
                 peak: 0.into(),
+                coalescing: Mutex::new(None),
                 fails: Mutex::new(None),
             }
         }
@@ -972,7 +1047,9 @@ mod tests {
         }
 
         fn read_hints(&self) -> ReadHints {
-            ReadHints::default().with_supports_get_partial(true)
+            ReadHints::default()
+                .with_supports_get_partial(true)
+                .with_coalescing(*self.coalescing.lock().unwrap())
         }
 
         fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, zarrs_storage::StorageError> {
@@ -1052,6 +1129,73 @@ mod tests {
         // Each of the 4 shards is read on its own reader, more at once than the 2 decoders
         let peak = slow.peak.load(std::sync::atomic::Ordering::SeqCst);
         assert!(peak > 2, "only {peak} reads were in flight at once");
+        Ok(())
+    }
+
+    /// The requests of a step of a chunk's read run at once, though the chunk has one reader.
+    #[cfg(feature = "async")]
+    #[test]
+    fn retrieve_chunks_into_overlaps_the_requests_of_a_chunk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = Arc::new(MemoryStore::default());
+        let mut builder = ArrayBuilder::new(vec![64, 8], vec![32, 8], data_type::uint16(), 0u16);
+        builder.subchunk_shape(vec![4, 8]);
+        let array = builder.build(store.clone(), "/array")?;
+        let data: Vec<u16> = (0..512).collect();
+        array.store_array_subset(&[0..64, 0..8], &data, &Resources::default())?;
+        let slow = Arc::new(SlowStore::new(store, Duration::from_millis(20)));
+        // No coalescing, so each subchunk is a request of its own
+        *slow.coalescing.lock().unwrap() = Some(zarrs_storage::ReadCoalescing::new(0, 0));
+        let storage: Arc<dyn SyncReadableStorageTraits> = slow.clone();
+        // One row of each of the 8 subchunks of each of the 2 shards
+        let boxes: Vec<ArraySubset> = (0..8)
+            .map(|i| ArraySubset::new_with_ranges(&[i * 4 + 1..i * 4 + 2, 0..8]))
+            .collect();
+        let mut output = vec![0u8; 2 * 8 * 8 * 2];
+        let cells = UnsafeCellSlice::new(&mut output);
+        let mut reads = Vec::new();
+        for shard in 0..2u64 {
+            // SAFETY: the output segments of the shards are disjoint
+            let view = unsafe {
+                ArrayBytesFixedDisjointView::new(
+                    cells,
+                    2,
+                    &[128],
+                    ArraySubset::new_with_ranges(&[shard * 64..(shard + 1) * 64]),
+                )?
+            };
+            reads.push(ChunkRead {
+                key: array.chunk_key(&[shard, 0])?,
+                shape: array.chunk_shape(&[shard, 0])?,
+                indexer: PlanIndexer::Borrowed(&boxes),
+                target: ArrayBytesTarget::from(view),
+                prepared: None,
+            });
+        }
+        retrieve_chunks_into(
+            &array.codecs_bound(),
+            &storage,
+            reads,
+            &CodecOptions::default(),
+            &Resources::default()
+                .with_compute_target(1)
+                .with_io_target(8),
+        )?;
+        let output: Vec<u16> = output
+            .chunks_exact(2)
+            .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+            .collect();
+        let expected: Vec<u16> = (0..2u16)
+            .flat_map(|shard| {
+                (0..8u16).flat_map(move |i| (0..8).map(move |c| (shard * 32 + i * 4 + 1) * 8 + c))
+            })
+            .collect();
+        assert_eq!(output, expected);
+        let peak = slow.peak.load(SeqCst);
+        // More than one request of each of the 2 shards, and no more than `io_target`
+        assert!(peak > 2, "only {peak} requests were in flight at once");
+        assert!(peak <= 8, "{peak} requests were in flight at once");
         Ok(())
     }
 
