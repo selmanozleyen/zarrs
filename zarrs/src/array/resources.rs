@@ -150,8 +150,15 @@ impl Resources {
     /// Return the read coalescing override, if set.
     ///
     /// Nearby byte ranges of the same key are coalesced into one storage request as hinted by
-    /// [`ReadHints::coalescing`](zarrs_storage::ReadHints::coalescing), unless overridden here.
+    /// [`ReadHints::coalescing`](zarrs_storage::ReadHints::coalescing) (or, for a chunk the store
+    /// answered would block, [`ReadHints::blocking_coalescing`](zarrs_storage::ReadHints::blocking_coalescing)),
+    /// unless overridden here.
     /// Set a [`ReadCoalescing`] with `max_coalesced_bytes == 0` to disable coalescing.
+    ///
+    /// The override is for reads that may wait for data I/O: a multi-chunk read (see
+    /// [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into)) reads a chunk
+    /// the store serves without waiting as the store hints, as its requests cost little, so a
+    /// `max_coalesced_bytes == 0` here does not disable coalescing for it.
     #[must_use]
     pub fn read_coalescing(&self) -> Option<ReadCoalescing> {
         self.read_coalescing
@@ -176,6 +183,11 @@ impl Resources {
     /// whose estimated compute size is at least `threshold` bytes onto Rayon so they do not block
     /// the async executor. When `None` (or on `wasm32`, or when polled on a Rayon thread), compute
     /// steps run inline on the polling task.
+    ///
+    /// A [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into) of more
+    /// chunks than [`compute_target`](Self::compute_target) threads offloads the decode steps of
+    /// its reader threads likewise, so with `None` it decodes on its readers, up to
+    /// [`io_target`](Self::io_target) chunks at once.
     #[must_use]
     pub fn compute_offload_threshold(&self) -> Option<u64> {
         self.compute_offload_threshold
