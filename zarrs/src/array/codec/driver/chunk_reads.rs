@@ -183,16 +183,18 @@ where
     };
 
     // More chunks than decoders: a reader pool and a decode pool. A two-step read blocks on its
-    // reads and decodes, so not from a Rayon worker, which may be needed to run them, nor from
-    // within another executor.
+    // reads and decodes, so not from a Rayon worker, which may be needed to run them, a reader,
+    // or within another executor.
     #[cfg(all(feature = "async", not(target_arch = "wasm32")))]
     if num_chunks > threads
         && rayon::current_thread_index().is_none()
+        && !super::io_pool::IoPool::in_any_pool()
         && futures::executor::enter().is_ok()
     {
+        // At least as many readers as decoders, as each reader waits for its chunk's decodes
         let readers = match resources.io_target() {
             0 => MAX_READERS,
-            target => target.min(MAX_READERS),
+            target => target.max(threads).min(MAX_READERS),
         };
         return two_step::read(
             &reader,
@@ -430,9 +432,8 @@ fn decode_whole(
 /// The two-step read of many chunks: each chunk on a reader thread, its decodes on Rayon.
 #[cfg(all(feature = "async", not(target_arch = "wasm32")))]
 mod two_step {
-    use std::collections::HashMap;
     use std::sync::mpsc;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, OnceLock};
 
     use zarrs_codec::plan::{DecodeRequest, PlanIndexer, TaskTarget};
     use zarrs_codec::{ArrayBytesTarget, ArrayCodecTraits};
@@ -446,7 +447,7 @@ mod two_step {
     use super::super::{
         async_drive_offload, async_drive_prepare_then_offload, spawn_on_rayon, with_offload_scope,
     };
-    use super::{ChunkRead, ChunkReadError, ChunkReader, PlannedRead, decode_whole, lock};
+    use super::{ChunkRead, ChunkReadError, ChunkReader, PlannedRead, decode_whole};
     use crate::array::Resources;
     use crate::array::codec::CodecIoError;
     use crate::array::codec::planned_partial_decoder::{
@@ -477,11 +478,11 @@ mod two_step {
             .map_or(u64::MAX, |limit| limit as u64);
         let (storage, offload) = (&storage, &offload);
         let (done, finished) = mpsc::channel();
-        reader_pool(readers).scope(|scope| {
+        reader_pool().scope(|scope| {
             let mut chunks = (0..num_chunks).map(read).peekable();
-            let (mut in_flight, mut bytes, mut failed) = (0, 0u64, None);
+            let (mut in_flight, mut bytes, mut failed, mut panicked) = (0, 0u64, None, None);
             loop {
-                while in_flight < readers && failed.is_none() {
+                while in_flight < readers && failed.is_none() && panicked.is_none() {
                     let Some(chunk) = chunks.next_if(|chunk| {
                         in_flight == 0
                             || chunk.as_ref().is_ok_and(|chunk| {
@@ -502,18 +503,29 @@ mod two_step {
                     in_flight += 1;
                     let done = done.clone();
                     scope.spawn(move || {
-                        let result = read_chunk(reader, &mut chunk, storage, offload, resources);
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            read_chunk(reader, &mut chunk, storage, offload, resources)
+                        }));
                         let _ = done.send((chunk_bytes, result));
                     });
                 }
                 if in_flight == 0 {
+                    if let Some(panic) = panicked {
+                        std::panic::resume_unwind(panic);
+                    }
                     return failed.map_or(Ok(()), Err);
                 }
                 let (chunk_bytes, result) = finished.recv().expect("a reader sends its result");
                 in_flight -= 1;
-                bytes -= chunk_bytes;
-                if let Err(err) = result {
-                    failed.get_or_insert(E::from(err));
+                bytes = bytes.saturating_sub(chunk_bytes);
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        failed.get_or_insert(E::from(err));
+                    }
+                    Err(panic) => {
+                        panicked.get_or_insert(panic);
+                    }
                 }
             }
         })
@@ -645,13 +657,10 @@ mod two_step {
         Ok(())
     }
 
-    /// The I/O pool of `readers` threads, kept for later reads with as many readers.
-    fn reader_pool(readers: usize) -> &'static IoPool {
-        static POOLS: OnceLock<Mutex<HashMap<usize, &'static IoPool>>> = OnceLock::new();
-        let mut pools = lock(POOLS.get_or_init(Mutex::default));
-        pools
-            .entry(readers)
-            .or_insert_with(|| Box::leak(Box::new(IoPool::new(readers))))
+    /// The reader threads of every two-step read; each read keeps to its own reader count.
+    fn reader_pool() -> &'static IoPool {
+        static POOL: OnceLock<IoPool> = OnceLock::new();
+        POOL.get_or_init(|| IoPool::new(super::MAX_READERS))
     }
 
     /// A sync store whose requests run, as futures, on the thread that polls them.
@@ -674,6 +683,7 @@ mod two_step {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "async")]
     use std::time::Duration;
 
     use unsafe_cell_slice::UnsafeCellSlice;
@@ -682,13 +692,11 @@ mod tests {
     use super::*;
     use crate::array::{ArrayBuilder, ArrayBytesFixedDisjointView, ArraySubset, data_type};
 
-    /// Read box lists and whole chunks of a sharded and an unsharded array, inline and on the I/O pool.
+    /// Read box lists and whole chunks of a sharded and an unsharded array, inline (as many decode
+    /// threads as chunks) and, with the `async` feature, on readers (fewer).
     #[test]
     fn retrieve_chunks_into_box_lists() -> Result<(), Box<dyn std::error::Error>> {
-        for (sharded, threshold) in itertools::iproduct!(
-            [false, true],
-            [None, Some(Duration::ZERO), Some(Duration::from_mins(1))]
-        ) {
+        for (sharded, threads) in itertools::iproduct!([false, true], [2, 4]) {
             let store = Arc::new(MemoryStore::default());
             let mut builder = ArrayBuilder::new(vec![12, 8], vec![4, 8], data_type::uint16(), 7u16);
             if sharded {
@@ -764,9 +772,8 @@ mod tests {
                 });
             }
             let resources = Resources::default()
-                .with_compute_target(2)
-                .with_io_target(8)
-                .with_sync_io_pool_threshold(threshold);
+                .with_compute_target(threads)
+                .with_io_target(8);
             retrieve_chunks_into(
                 &codecs,
                 &storage,
@@ -780,7 +787,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 output, expected,
-                "sharded={sharded} threshold={threshold:?}"
+                "sharded={sharded} threads={threads}"
             );
         }
         Ok(())
@@ -1059,7 +1066,7 @@ mod tests {
                 .collect();
             assert_eq!(output, expected);
         }
-        // With the indexes kept, the second read is a read of each shard's subchunks
+        // Each of the 4 shards is read on its own reader, more at once than the 2 decoders
         let peak = slow.peak.load(std::sync::atomic::Ordering::SeqCst);
         assert!(peak > 2, "only {peak} reads were in flight at once");
         Ok(())
@@ -1125,6 +1132,71 @@ mod tests {
                 "{peak} requests at once without a limit"
             );
         }
+        Ok(())
+    }
+
+    /// A read whose store panics on a reader panics too, after its other chunks are done.
+    #[cfg(feature = "async")]
+    #[test]
+    fn retrieve_chunks_into_passes_on_a_reader_panic() -> Result<(), Box<dyn std::error::Error>> {
+        struct PanickingStore;
+        impl SyncReadableStorageTraits for PanickingStore {
+            fn get_partial_many<'a>(
+                &'a self,
+                _key: &StoreKey,
+                _byte_ranges: zarrs_storage::byte_range::ByteRangeIterator<'a>,
+            ) -> Result<zarrs_storage::SyncMaybeBytesIterator<'a>, zarrs_storage::StorageError>
+            {
+                panic!("the store failed")
+            }
+            fn size_key(
+                &self,
+                _key: &StoreKey,
+            ) -> Result<Option<u64>, zarrs_storage::StorageError> {
+                panic!("the store failed")
+            }
+            fn supports_get_partial(&self) -> bool {
+                true
+            }
+        }
+        let array = ArrayBuilder::new(vec![32, 8], vec![4, 8], data_type::uint16(), 0u16)
+            .build(Arc::new(MemoryStore::default()), "/array")?;
+        let storage: Arc<dyn SyncReadableStorageTraits> = Arc::new(PanickingStore);
+        let resources = Resources::default()
+            .with_compute_target(1)
+            .with_io_target(8);
+        let mut output = vec![0u8; 256 * 2];
+        let cells = UnsafeCellSlice::new(&mut output);
+        let mut reads = Vec::new();
+        for chunk in 0..8u64 {
+            // SAFETY: the output segments of the chunks are disjoint
+            let view = unsafe {
+                ArrayBytesFixedDisjointView::new(
+                    cells,
+                    2,
+                    &[256],
+                    ArraySubset::new_with_ranges(&[chunk * 32..(chunk + 1) * 32]),
+                )?
+            };
+            reads.push(ChunkRead {
+                key: array.chunk_key(&[chunk, 0])?,
+                shape: array.chunk_shape(&[chunk, 0])?,
+                indexer: PlanIndexer::Borrowed(&*ALL),
+                target: ArrayBytesTarget::from(view),
+                prepared: None,
+            });
+        }
+        let codecs = array.codecs_bound();
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retrieve_chunks_into(
+                &codecs,
+                &storage,
+                reads,
+                &CodecOptions::default(),
+                &resources,
+            )
+        }));
+        assert!(read.is_err());
         Ok(())
     }
 
