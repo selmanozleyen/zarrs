@@ -110,7 +110,7 @@ where
 /// Run `f` as the job given to `spawn`, returning a future of its result that resumes its panic,
 /// or [`None`] if the job was dropped without running.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn run_spawned<F, R>(
+fn run_spawned<F, R>(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>),
     f: F,
 ) -> impl std::future::Future<Output = Option<R>>
