@@ -41,7 +41,7 @@ impl std::fmt::Debug for ReadIntoBuffers<'_, '_> {
         f.debug_struct("ReadIntoBuffers")
             .field("buffers", &self.buffers.len())
             .field("len", &self.len)
-            .field("filled", &self.read)
+            .field("consumed", &self.read)
             .field("max_read_gap", &self.max_read_gap)
             .finish_non_exhaustive()
     }
@@ -123,9 +123,9 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
         self.len == 0
     }
 
-    /// The bytes of the range read.
+    /// The bytes of the range read, those of its gaps included.
     #[must_use]
-    pub const fn filled(&self) -> usize {
+    pub const fn consumed(&self) -> usize {
         self.read
     }
 
@@ -346,42 +346,30 @@ mod tests {
     }
 
     #[test]
-    fn read_into_by_default_reads_runs() {
+    fn read_into_is_unsupported_by_default() {
         use crate::store::MemoryStore;
-        use crate::{StoreKey, SyncReadableStorageTraits, SyncWritableStorageTraits, TryRead};
+        use crate::{
+            PartialReadOptions, StorageError, StoreKey, SyncReadableStorageTraits,
+            SyncWritableStorageTraits, TryRead,
+        };
 
         let store = MemoryStore::new();
         let key = StoreKey::new("a").unwrap();
-        let data: Vec<u8> = (0..100).collect();
-        store.set(&key, data.clone().into()).unwrap();
-        for wait in [true, false] {
-            let (mut a, mut b, mut c) = (
-                [MaybeUninit::<u8>::uninit(); 3],
-                [MaybeUninit::<u8>::uninit(); 3],
-                [MaybeUninit::<u8>::uninit(); 3],
-            );
-            let mut buffers: [&mut [MaybeUninit<u8>]; 3] = [&mut a, &mut b, &mut c];
-            // Runs 5..13 and 53..56
-            let gaps = [5, 2, 40];
-            let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(10);
-            let meta = if wait {
-                store.read_into(&key, 0, &mut cursor).unwrap()
-            } else {
-                match store.try_read_into(&key, 0, &mut cursor).unwrap() {
-                    TryRead::Ready(meta) => meta,
-                    _ => panic!("a memory store serves reads without waiting"),
-                }
-            };
-            assert!(meta.is_some() && cursor.is_full());
-            // SAFETY: every byte is filled
-            let bytes: Vec<u8> = a
-                .iter()
-                .chain(&b)
-                .chain(&c)
-                .map(|byte| unsafe { byte.assume_init() })
-                .collect();
-            assert_eq!(bytes, [5, 6, 7, 10, 11, 12, 53, 54, 55]);
-        }
+        store.set(&key, vec![1u8, 2, 3].into()).unwrap();
+        assert!(!store.reads_into());
+        let mut a = [MaybeUninit::<u8>::uninit(); 3];
+        let mut buffers: [&mut [MaybeUninit<u8>]; 1] = [&mut a];
+        let mut cursor = ReadIntoBuffers::new(&mut buffers);
+        let options = PartialReadOptions::default();
+        assert!(matches!(
+            store.read_into(&key, 0, &mut cursor, &options),
+            Err(StorageError::Unsupported(_))
+        ));
+        assert!(matches!(
+            store.try_read_into(&key, 0, &mut cursor, &options),
+            Ok(TryRead::Unsupported)
+        ));
+        assert_eq!(cursor.consumed(), 0);
     }
 
     #[test]

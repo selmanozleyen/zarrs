@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased](https://github.com/zarrs/zarrs/compare/zarrs_filesystem-v0.3.14...HEAD)
 
 ### Added
-- Read into buffers (`read_into`, `try_read_into`) with vectored reads straight into them on Linux, without direct I/O: `preadv`, and `preadv2` with `RWF_NOWAIT` for reads that do not wait, hinting `ReadHints::reads_into`
+- Read into buffers (`read_into`, `try_read_into`) with vectored reads straight into them on Linux, without direct I/O: `preadv`, and `preadv2` with `RWF_NOWAIT` for reads that do not wait (`reads_into`)
 - Add `FilesystemStoreOptions::read_buffer_pool_size` (default 0, disabled) to keep the buffers of reads of at least 64 KiB for reuse by later reads of the same size, so reads decoded on other threads neither allocate and fault in new buffers nor free buffers allocated on another thread, which with many threads waits on the allocator's locks
 - Add `WriteDurability` and `FilesystemStoreOptions::write_durability` to configure what a write guarantees after a power failure
   - `None` (default) leaves synchronisation to `flush`, `Ordered` calls `File::sync_data` before returning or renaming into place, and `Durable` also synchronises the directory holding the file after creating, renaming or erasing it, and the parent of each directory created or erased for it

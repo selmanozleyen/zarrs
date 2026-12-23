@@ -966,17 +966,12 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         key: &StoreKey,
         offset: u64,
         buffers: &mut ReadIntoBuffers<'_, '_>,
+        options: &PartialReadOptions<'_>,
     ) -> Result<Option<PartialReadMeta>, StorageError> {
-        if self.inner.options.direct_io {
-            let range = ByteRange::FromStart(offset, Some(buffers.remaining() as u64));
-            let Some(bytes) = self.get_partial(key, range)? else {
-                return Ok(None);
-            };
-            if bytes.len() != buffers.remaining() {
-                return Err(InvalidByteRangeError::new(range, offset + bytes.len() as u64).into());
-            }
-            buffers.put_slice(&bytes);
-            return Ok(Some(PartialReadMeta::default()));
+        if self.inner.options.direct_io || options.if_match.is_some() {
+            return Err(StorageError::Unsupported(
+                "reads into buffers with direct I/O or conditional reads".to_string(),
+            ));
         }
         let Some(handle) = self.open_or_cached(key)? else {
             return Ok(None);
@@ -988,6 +983,12 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         ))
     }
 
+    /// Reads straight into buffers with vectored reads of a file on Linux, without
+    /// [direct I/O](FilesystemStoreOptions::direct_io).
+    fn reads_into(&self) -> bool {
+        cfg!(target_os = "linux") && !self.inner.options.direct_io
+    }
+
     /// Serves reads into buffers of data in the page cache on Linux, as
     /// [`try_get_partial_many`](Self::try_get_partial_many) does, with vectored reads.
     #[cfg(target_os = "linux")]
@@ -996,11 +997,15 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         key: &StoreKey,
         offset: u64,
         buffers: &mut ReadIntoBuffers<'_, '_>,
+        options: &PartialReadOptions<'_>,
     ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
         if self.inner.options.direct_io
             || (self.inner.handle_cache.is_none() && !self.inner.opens.opens())
         {
             return Ok(TryRead::Unsupported);
+        }
+        if options.if_match.is_some() {
+            return Ok(TryRead::WouldBlock);
         }
         let handle = match self.try_open(key)? {
             TryRead::Ready(Some(handle)) => handle,
@@ -1061,8 +1066,6 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
             .with_coalescing(Some(ReadCoalescing::new(4 * 1024, 1024 * 1024)))
             // A read that blocks on the device costs more than the bytes between two ranges
             .with_blocking_coalescing(Some(ReadCoalescing::new(64 * 1024, 1024 * 1024)))
-            // Vectored reads of a file straight into the buffers, off direct I/O, on Linux
-            .with_reads_into(cfg!(target_os = "linux") && !self.inner.options.direct_io)
     }
 }
 
@@ -1264,9 +1267,14 @@ mod tests {
             let mut buffers: Vec<&mut [MaybeUninit<u8>]> = bytes.chunks_mut(2).collect();
             let mut cursor = ReadIntoBuffers::new(&mut buffers);
             let meta = if wait {
-                store.read_into(key, offset, &mut cursor)?
+                store.read_into(key, offset, &mut cursor, &PartialReadOptions::default())?
             } else {
-                match store.try_read_into(key, offset, &mut cursor)? {
+                match store.try_read_into(
+                    key,
+                    offset,
+                    &mut cursor,
+                    &PartialReadOptions::default(),
+                )? {
                     TryRead::Ready(meta) => meta,
                     _ => return Ok(None),
                 }
@@ -1305,7 +1313,9 @@ mod tests {
         let gaps = vec![1; buffers.len()];
         let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(1);
         assert_eq!(cursor.len(), 4500);
-        store.read_into(&key, 10, &mut cursor)?.ok_or("missing")?;
+        store
+            .read_into(&key, 10, &mut cursor, &PartialReadOptions::default())?
+            .ok_or("missing")?;
         assert!(cursor.is_full());
         // SAFETY: every byte is filled
         let bytes: Vec<u8> = bytes
@@ -1327,9 +1337,9 @@ mod tests {
         for wait in [true, false] {
             let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(100);
             let read = if wait {
-                store.read_into(&key, 0, &mut cursor)?
+                store.read_into(&key, 0, &mut cursor, &PartialReadOptions::default())?
             } else {
-                match store.try_read_into(&key, 0, &mut cursor)? {
+                match store.try_read_into(&key, 0, &mut cursor, &PartialReadOptions::default())? {
                     TryRead::Ready(read) => read,
                     _ => continue,
                 }

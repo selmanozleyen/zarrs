@@ -252,8 +252,8 @@ impl PageCacheReads {
         if buffers.is_full() {
             return Ok(true);
         }
-        let start = buffers.filled();
-        let at = |buffers: &ReadIntoBuffers<'_, '_>| offset + (buffers.filled() - start) as u64;
+        let start = buffers.consumed();
+        let at = |buffers: &ReadIntoBuffers<'_, '_>| offset + (buffers.consumed() - start) as u64;
         if self.0.load(Ordering::Relaxed) == NOWAIT {
             let mut scratch = Vec::new();
             while !buffers.is_full() {
@@ -286,7 +286,8 @@ impl PageCacheReads {
             }
         }
         if self.0.load(Ordering::Relaxed) == CACHESTAT {
-            match cached_pages(fd, at(buffers), buffers.remaining() as u64) {
+            // Each run read, not the long gaps skipped between them
+            match cached_runs(fd, buffers, at(buffers)) {
                 Cachestat::All => return read_vectored(fd, buffers, at(buffers)).map(|()| true),
                 Cachestat::NotAll => return Ok(false),
                 Cachestat::Unsupported => self.0.store(NEITHER, Ordering::Relaxed),
@@ -434,6 +435,36 @@ enum Cachestat {
     NotAll,
     /// The kernel has no `cachestat`.
     Unsupported,
+}
+
+/// Whether the runs of the unread `buffers` (read at `offset`) are all in the page cache: the
+/// buffers and the gaps between them, but not the gaps longer than their
+/// [`max_read_gap`](ReadIntoBuffers::max_read_gap), which are not read, nor the gap before the
+/// first.
+fn cached_runs(fd: RawFd, buffers: &ReadIntoBuffers<'_, '_>, offset: u64) -> Cachestat {
+    let max_read_gap = buffers.max_read_gap() as u64;
+    let (mut at, mut run) = (offset, None::<(u64, u64)>);
+    let mut runs = Vec::new();
+    for (gap, len) in buffers.unread_parts() {
+        let start = at + gap;
+        run = match run {
+            Some((run_start, _)) if gap <= max_read_gap => Some((run_start, start + len)),
+            Some(done) => {
+                runs.push(done);
+                Some((start, start + len))
+            }
+            None => Some((start, start + len)),
+        };
+        at = start + len;
+    }
+    runs.extend(run);
+    for (start, end) in runs.into_iter().filter(|(start, end)| end > start) {
+        match cached_pages(fd, start, end - start) {
+            Cachestat::All => {}
+            other => return other,
+        }
+    }
+    Cachestat::All
 }
 
 /// `struct cachestat_range` of `linux/mman.h`.

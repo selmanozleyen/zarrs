@@ -351,8 +351,7 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
     }
 
     fn read_hints(&self) -> ReadHints {
-        // Reads into buffers are not forwarded, so they copy
-        self.storage.read_hints().with_reads_into(false)
+        self.storage.read_hints()
     }
 }
 

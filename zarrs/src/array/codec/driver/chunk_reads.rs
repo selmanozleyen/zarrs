@@ -8,6 +8,10 @@
 //! wait, with requests coalesced for reads that wait. With more chunks than Rayon threads, each
 //! chunk is read on a reader thread, many at a time, its larger decode steps running
 //! single-threaded on Rayon as its bytes land; otherwise on a Rayon thread.
+//!
+//! The selection of a chunk whose stored bytes are its elements is read straight into its target
+//! from a store that reads into buffers
+//! ([`reads_into`](SyncReadableStorageTraits::reads_into)), with no read buffer to decode.
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -91,7 +95,8 @@ pub struct ChunkRead<'a> {
 /// reads the chunk (for a shard: its decoded index), and plans from a filled slot without
 /// preparing it again. A decoder that holds all of the chunk (a whole fetched chunk) or knows it
 /// is missing is not kept, so a slot holds no chunk data and a chunk written later is seen. A read
-/// that finds the chunk changed since its decoder was prepared empties the slot.
+/// that finds the chunk changed since its decoder was prepared empties the slot. A read of a shard
+/// straight into its target keeps the index it reads, as a prepared decoder of the shard.
 #[derive(Debug, Default)]
 pub struct PreparedSlot(Mutex<Option<Arc<dyn PreparedDecoder>>>);
 
@@ -135,12 +140,19 @@ impl PreparedSlot {
 /// [`ReadHints::coalescing`].
 ///
 /// With more chunks than [`Resources::compute_target`] Rayon threads (and the `async` feature, not
-/// from a Rayon worker, an I/O pool worker or another executor), each chunk is read on one of up
-/// to [`Resources::io_target`] reader threads, as many at a time as fit
-/// [`Resources::fetched_bytes_limit`]. Each of its decode steps of at least
+/// from a Rayon worker, an I/O pool worker or another executor), each chunk is read on one of as
+/// many reader threads as the larger of [`Resources::io_target`] and those Rayon threads (at most
+/// 128), as many at a time as fit [`Resources::fetched_bytes_limit`], with up to
+/// [`Resources::io_target`] requests that wait in flight. Each of its decode steps of at least
 /// [`Resources::compute_offload_threshold`] bytes runs single-threaded on Rayon as its bytes land;
 /// a smaller one runs on the reader. Otherwise each chunk is read and decoded on a Rayon thread,
 /// sharing the threads when there are fewer chunks than threads.
+///
+/// The selection of a chunk whose stored bytes are its elements (its codecs pass its bytes through,
+/// alone or as the subchunk codecs of a shard) is read straight into its target from a store that
+/// reads into buffers ([`reads_into`](SyncReadableStorageTraits::reads_into)): its stored runs in
+/// one read, which reads through the gaps between them of at most the coalescing gap. If such a
+/// read finds the chunk is not as expected, it is read as any other, which writes its target again.
 ///
 /// A chunk that changes between the requests of its read (a store with conditional reads reports
 /// [`StorageError::PreconditionFailed`]) is read again whole.
@@ -197,7 +209,7 @@ where
         storage,
         read_hints: storage.read_hints(),
         options,
-        raw: raw::layout(codecs, storage.read_hints()),
+        raw: raw::layout(codecs, storage.read_hints(), storage.reads_into()),
     };
 
     let cached = CachedReads::new(&reader);
@@ -232,7 +244,7 @@ where
         .concurrent_limit(decoders)
         .try_for_each(|index| -> Result<(), E> {
             let mut chunk = read(index)?;
-            if read_raw(&reader, &cached, &mut chunk, &chunk_resources)? {
+            if read_raw(&reader, &cached, &mut chunk, &chunk_resources, || ())? {
                 return Ok(());
             }
             let tried = cached.read(&mut chunk, &chunk_resources)?;
@@ -257,6 +269,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct CachedReads<'r> {
     reader: &'r ChunkReader<'r>,
     supported: AtomicBool,
+    /// Whether the store reads into buffers, as it answered so far.
+    reads_into: AtomicBool,
+    /// Whether the store reads into buffers without waiting, as it answered so far.
+    tries_into: AtomicBool,
 }
 
 impl<'r> CachedReads<'r> {
@@ -264,6 +280,8 @@ impl<'r> CachedReads<'r> {
         Self {
             reader,
             supported: AtomicBool::new(true),
+            reads_into: AtomicBool::new(true),
+            tries_into: AtomicBool::new(true),
         }
     }
 
@@ -641,27 +659,32 @@ fn decode_whole(
 }
 
 /// Read the selection of `chunk` straight into its target if its stored bytes are its elements:
-/// first without waiting while the store serves such reads, then with waiting, the ranges of each
-/// read coalesced as for any other read.
+/// first without waiting while the store serves such reads, then with waiting, holding what `wait`
+/// returns (e.g. a permit for a request) while it does, the ranges of each read coalesced as for
+/// any other read.
 ///
 /// Returns `false` if the chunk is to be read as any other (e.g. it is missing, or its stored bytes
 /// are not its elements); its target may then be partly written.
-fn read_raw(
+fn read_raw<W>(
     reader: &ChunkReader<'_>,
     cached: &CachedReads<'_>,
     chunk: &mut ChunkRead<'_>,
     resources: &Resources,
+    wait: impl FnOnce() -> W,
 ) -> Result<bool, ChunkReadError> {
     let Some(layout) = reader.raw else {
         return Ok(false);
     };
+    if !cached.reads_into.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
     let key = chunk.key.clone();
     let storage = reader.storage.as_ref();
     let hints = reader.read_hints;
     let max_gap =
         |coalescing: Option<zarrs_storage::ReadCoalescing>| coalescing.map_or(0, |c| c.max_gap);
     let mut tried = Tried::Unsupported;
-    if cached.supported.load(Ordering::Relaxed) {
+    if cached.supported.load(Ordering::Relaxed) && cached.tries_into.load(Ordering::Relaxed) {
         // Coalesced as the store hints, as any read that does not wait
         let gap = max_gap(hints.coalescing);
         match raw::read(
@@ -675,7 +698,11 @@ fn read_raw(
         ) {
             Ok(raw::Read::Done) => return Ok(true),
             Ok(raw::Read::Other) => return Ok(false),
-            Ok(raw::Read::Unsupported) => cached.supported.store(false, Ordering::Relaxed),
+            Ok(raw::Read::Copies) => {
+                cached.reads_into.store(false, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Ok(raw::Read::Unsupported) => cached.tries_into.store(false, Ordering::Relaxed),
             // An error, as a read that waits meets it again unless it is transient
             Ok(raw::Read::WouldBlock) | Err(_) => tried = Tried::WouldBlock,
         }
@@ -685,6 +712,7 @@ fn read_raw(
         &resources,
         hints.coalescing,
     ));
+    let _waiting = wait();
     match raw::read(
         layout,
         reader.codecs,
@@ -697,6 +725,10 @@ fn read_raw(
     .map_err(|err| ChunkReadError::new(&key, err))?
     {
         raw::Read::Done => Ok(true),
+        raw::Read::Copies => {
+            cached.reads_into.store(false, Ordering::Relaxed);
+            Ok(false)
+        }
         raw::Read::Other | raw::Read::WouldBlock | raw::Read::Unsupported => Ok(false),
     }
 }
@@ -722,8 +754,8 @@ mod raw {
     use crate::array::CodecChainBound;
     use crate::array::codec::CodecIoError;
     use crate::array::codec::array_to_bytes::sharding::{
-        PreparedShardIndex, ShardingCodecBound, ShardingIndexLocation, decode_index_of,
-        index_encoded_size, prepared_shard, prepared_shard_index,
+        ShardingCodecBound, ShardingIndexLocation, decode_index_of, index_encoded_size,
+        prepared_shard, prepared_shard_index,
     };
     use crate::array::codec::planned_partial_decoder::fixed_decoded_elem_size;
 
@@ -745,25 +777,27 @@ mod raw {
     }
 
     /// How the stored bytes of a chunk encoded with `codecs` may be its elements, if a store with
-    /// `hints` reads straight into buffers.
+    /// `hints` reads straight into buffers (`reads_into`).
     ///
     /// A shard is read with a request for its index and others for its subchunks, so not from a
     /// store with conditional reads, which the reads of a shard that may change use to see one
     /// version of it.
-    pub(super) fn layout(codecs: &CodecChainBound, hints: ReadHints) -> Option<Layout<'_>> {
-        if !hints.reads_into {
+    pub(super) fn layout(
+        codecs: &CodecChainBound,
+        hints: ReadHints,
+        reads_into: bool,
+    ) -> Option<Layout<'_>> {
+        if !reads_into
+            || !codecs.array_to_array_codecs().is_empty()
+            || !codecs.bytes_to_bytes_codecs().is_empty()
+        {
             return None;
         }
-        let sharding = (codecs.array_to_array_codecs().is_empty()
-            && codecs.bytes_to_bytes_codecs().is_empty())
-        .then(|| {
-            codecs
-                .array_to_bytes_codec()
-                .as_any()
-                .downcast_ref::<ShardingCodecBound>()
-        })
-        .flatten();
-        match sharding {
+        match codecs
+            .array_to_bytes_codec()
+            .as_any()
+            .downcast_ref::<ShardingCodecBound>()
+        {
             Some(_) if hints.supports_conditional_read => None,
             Some(sharding) => Some(Layout::Shard(sharding)),
             None => Some(Layout::Chunk),
@@ -779,8 +813,10 @@ mod raw {
         Other,
         /// A read would wait.
         WouldBlock,
-        /// The store never serves a read without waiting.
+        /// The store never reads into buffers without waiting.
         Unsupported,
+        /// The store does not read into buffers: it copies.
+        Copies,
     }
 
     /// Selected bytes of a chunk: where they are stored (`None` if in a missing subchunk, so the
@@ -864,7 +900,19 @@ mod raw {
         {
             return Ok(Read::Other);
         }
+        // Regions of the target too short to read into one by one, unless there is only one
+        let region = view.contiguous_bytes_len() as u64;
+        if region < MIN_BUFFER_LEN && region < view.num_elements() * element_size as u64 {
+            return Ok(Read::Other);
+        }
         let shape_u64: Vec<u64> = shape.iter().map(|extent| extent.get()).collect();
+        // A whole shard with no slot to keep its index in is read with one request, as any other
+        if matches!(layout, Layout::Shard(_))
+            && prepared.is_none()
+            && indexer.covers_array(&shape_u64)
+        {
+            return Ok(Read::Other);
+        }
         // The selected bytes, in the order of the elements of the target
         let ranges = indexer
             .iter_contiguous_byte_ranges(&shape_u64, element_size)
@@ -961,8 +1009,7 @@ mod raw {
             let kept = slot.and_then(PreparedSlot::get);
             let (entries, size): (Option<std::borrow::Cow<'_, [u64]>>, Option<u64>) =
                 match kept.as_deref().and_then(prepared_shard_index) {
-                    Some(PreparedShardIndex::Missing) => (None, None),
-                    Some(PreparedShardIndex::Index(entries)) => (Some(entries.into()), None),
+                    Some(entries) => (Some(entries.into()), None),
                     None => {
                         match self.read_index(storage, index_size, &per_shard_nz, wait, options)? {
                             Ok((entries, size)) => (Some(entries.into()), Some(size)),
@@ -994,7 +1041,7 @@ mod raw {
                 }
                 // Keep an index just read and found valid
                 if let Some(slot) = slot.filter(|_| size.is_some()) {
-                    slot.fill(&prepared_shard(codec, self.shape, Some(entries.to_vec()))?);
+                    slot.fill(&prepared_shard(codec, self.shape, entries.to_vec())?);
                 }
             }
             let pieces = located
@@ -1233,7 +1280,10 @@ mod raw {
                 // A selection of some elements more than once
                 return Ok(Read::Other);
             };
-            gaps.push(usize::try_from(gap).map_err(|_| tiling())?);
+            let Ok(gap) = usize::try_from(gap) else {
+                return Ok(Read::Other);
+            };
+            gaps.push(gap);
             end = stored + buffer.len() as u64;
             buffers.push(buffer);
         }
@@ -1278,10 +1328,14 @@ mod raw {
         wait: bool,
     ) -> Result<Result<PartialReadMeta, Read>, StorageError> {
         let mut buffers = ReadIntoBuffers::with_gaps(buffers, gaps).with_max_read_gap(max_read_gap);
+        let options = PartialReadOptions::default();
         let read = if wait {
-            storage.read_into(key, offset, &mut buffers)?
+            match storage.read_into(key, offset, &mut buffers, &options) {
+                Err(StorageError::Unsupported(_)) => return Ok(Err(Read::Copies)),
+                read => read?,
+            }
         } else {
-            match storage.try_read_into(key, offset, &mut buffers)? {
+            match storage.try_read_into(key, offset, &mut buffers, &options)? {
                 TryRead::Ready(read) => read,
                 TryRead::Unsupported => return Ok(Err(Read::Unsupported)),
                 _ => return Ok(Err(Read::WouldBlock)),
@@ -1291,7 +1345,7 @@ mod raw {
             Some(meta) if buffers.is_full() => Ok(Ok(meta)),
             Some(_) => Err(StorageError::Other(format!(
                 "a read into buffers read {} of its {} bytes",
-                buffers.filled(),
+                buffers.consumed(),
                 buffers.len()
             ))),
             None => Ok(Err(Read::Other)),
@@ -1348,13 +1402,16 @@ mod two_step {
     where
         E: From<ChunkReadError>,
     {
+        // The requests in flight at once, of the reads that wait
+        let permits = Arc::new(Permits::new(match resources.io_target() {
+            0 => super::MAX_READERS,
+            target => target,
+        }));
         let storage: Arc<ReaderStorage> = Arc::new(SyncToAsyncStorageAdapter::new(
             Arc::clone(reader.storage),
-            RequestPoolSpawnBlocking(Arc::new(Permits::new(match resources.io_target() {
-                0 => super::MAX_READERS,
-                target => target,
-            }))),
+            RequestPoolSpawnBlocking(Arc::clone(&permits)),
         ));
+        let permits = &permits;
         // The bytes a chunk may fetch, with the wider of the gaps its reads may coalesce across
         let (general, blocking) = (
             chunk_fetched_bytes(reader, resources),
@@ -1395,7 +1452,7 @@ mod two_step {
                     let done = done.clone();
                     io.spawn(move || {
                         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            read_chunk(reader, cached, &mut chunk, storage, resources)
+                            read_chunk(reader, cached, &mut chunk, storage, permits, resources)
                         }));
                         let _ = done.send((chunk_bytes, result));
                     });
@@ -1432,9 +1489,12 @@ mod two_step {
         cached: &CachedReads<'_>,
         chunk: &mut ChunkRead<'_>,
         storage: &Arc<ReaderStorage>,
+        permits: &Permits,
         resources: &Resources,
     ) -> Result<(), ChunkReadError> {
-        if super::read_raw(reader, cached, chunk, resources)? {
+        // A read straight into the target that waits is a request of its own, on this thread
+        let wait = || futures::executor::block_on(permits.acquire());
+        if super::read_raw(reader, cached, chunk, resources, wait)? {
             return Ok(());
         }
         let tried = try_chunk(reader, cached, chunk, resources)
@@ -2535,18 +2595,23 @@ mod tests {
             key: &StoreKey,
             offset: u64,
             buffers: &mut ReadIntoBuffers<'_, '_>,
+            options: &PartialReadOptions<'_>,
         ) -> Result<Option<PartialReadMeta>, StorageError> {
             self.1.fetch_add(1, Ordering::Relaxed);
-            self.0.read_into(key, offset, buffers)
+            self.0.read_into(key, offset, buffers, options)
         }
         fn try_read_into(
             &self,
             key: &StoreKey,
             offset: u64,
             buffers: &mut ReadIntoBuffers<'_, '_>,
+            options: &PartialReadOptions<'_>,
         ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
             self.1.fetch_add(1, Ordering::Relaxed);
-            self.0.try_read_into(key, offset, buffers)
+            self.0.try_read_into(key, offset, buffers, options)
+        }
+        fn reads_into(&self) -> bool {
+            self.0.reads_into()
         }
         fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
             self.0.size_key(key)
@@ -2664,7 +2729,7 @@ mod tests {
             let counting = Arc::new(CountingReadsInto(store, AtomicUsize::new(0)));
             let array = crate::array::Array::open(counting.clone(), "/array")?;
             let resources = Resources::default().with_compute_target(threads);
-            for (rows, cols) in [(0..32, 0..512), (3..29, 64..448)] {
+            for (rows, cols) in [(0..32, 0..512), (3..29, 128..384)] {
                 let read: Vec<u16> =
                     array.retrieve_array_subset(&[rows.clone(), cols.clone()], &resources)?;
                 let expected: Vec<u16> = rows
@@ -2680,7 +2745,7 @@ mod tests {
             assert_eq!(
                 reads_into > 0,
                 reads_into_buffers,
-                "{reads_into} reads into buffers"
+                "{index_location:?} {subchunk_cols} swapped {swap}: {reads_into} reads into buffers"
             );
         }
         Ok(())
@@ -2801,6 +2866,85 @@ mod tests {
             .chunks_exact(2)
             .map(|b| u16::from_ne_bytes([b[0], b[1]]))
             .collect())
+    }
+
+    /// A store that forwards the reads of a filesystem store, its hints and its reads into buffers,
+    /// counting those, but does not say it reads into buffers (`reads_into`).
+    #[cfg(feature = "async")]
+    struct Unsaid(Arc<zarrs_filesystem::FilesystemStore>, AtomicUsize);
+
+    #[cfg(feature = "async")]
+    impl SyncReadableStorageTraits for Unsaid {
+        fn get_partial_many<'a>(
+            &'a self,
+            key: &StoreKey,
+            byte_ranges: ByteRangeIterator<'a>,
+        ) -> Result<SyncMaybeBytesIterator<'a>, StorageError> {
+            self.0.get_partial_many(key, byte_ranges)
+        }
+        fn get_partial_many_with_meta<'a>(
+            &'a self,
+            key: &StoreKey,
+            byte_ranges: ByteRangeIterator<'a>,
+            options: &PartialReadOptions<'_>,
+        ) -> Result<Option<(SyncBytesIterator<'a>, PartialReadMeta)>, StorageError> {
+            self.0.get_partial_many_with_meta(key, byte_ranges, options)
+        }
+        fn try_get_partial_many<'a>(
+            &'a self,
+            key: &StoreKey,
+            byte_ranges: ByteRangeIterator<'a>,
+            options: &PartialReadOptions<'_>,
+        ) -> Result<TryRead<Option<(SyncBytesIterator<'a>, PartialReadMeta)>>, StorageError>
+        {
+            self.0.try_get_partial_many(key, byte_ranges, options)
+        }
+        fn read_into(
+            &self,
+            key: &StoreKey,
+            offset: u64,
+            buffers: &mut ReadIntoBuffers<'_, '_>,
+            options: &PartialReadOptions<'_>,
+        ) -> Result<Option<PartialReadMeta>, StorageError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.read_into(key, offset, buffers, options)
+        }
+        fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+            self.0.size_key(key)
+        }
+        fn supports_get_partial(&self) -> bool {
+            true
+        }
+        fn read_hints(&self) -> ReadHints {
+            self.0.read_hints()
+        }
+    }
+
+    /// A store that does not say it reads into buffers, though it forwards the hints of one that
+    /// does, is read as any other, never into buffers.
+    #[cfg(feature = "async")]
+    #[test]
+    fn retrieve_chunks_into_reads_as_any_other_from_stores_that_copy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for ((index_location, subchunk_cols), threads) in
+            itertools::iproduct!(raw_layouts(), [1, 64])
+        {
+            let dir = tempfile::tempdir()?;
+            let store = Arc::new(zarrs_filesystem::FilesystemStore::new(dir.path())?);
+            write_raw_array(&store, index_location, subchunk_cols, false)?;
+            let storage = Arc::new(Unsaid(store, AtomicUsize::new(0)));
+            let array = crate::array::Array::open(storage.clone(), "/array")?;
+            let read: Vec<u16> = array.retrieve_array_subset(
+                &[3..29, 128..384],
+                &Resources::default().with_compute_target(threads),
+            )?;
+            let expected: Vec<u16> = (3..29)
+                .flat_map(|row| (128..384).map(move |col| raw_value(row, col)))
+                .collect();
+            assert_eq!(read, expected, "{index_location:?} {subchunk_cols}");
+            assert_eq!(storage.1.load(Ordering::Relaxed), 0);
+        }
+        Ok(())
     }
 
     /// A shard rewritten smaller after its index was kept is read from its new index: the read

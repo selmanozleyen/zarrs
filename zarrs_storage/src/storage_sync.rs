@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use auto_impl::auto_impl;
 
-use super::byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError};
+use super::byte_range::{ByteRange, ByteRangeIterator};
 use super::{
     MaybeBytes, MaybeSend, MaybeSync, OffsetBytesIterator, PartialReadMeta, PartialReadOptions,
     StorageError, StoreKey, StoreKeys, StoreKeysPrefixes, StorePrefix, StorePrefixes,
@@ -88,48 +88,48 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
     }
 
     /// Read the [`remaining`](ReadIntoBuffers::remaining) bytes of the value at `key` from
-    /// `offset` into the unfilled part of `buffers`, in order, and return the metadata of the read.
+    /// `offset` straight into the unfilled part of `buffers`, in order, skipping their gaps, and
+    /// return the metadata of the read, which reports the total size of the value.
     ///
     /// Returns [`None`] if the key is not found. The reader may assume initialised only the bytes
-    /// of the buffers the read [`filled`](ReadIntoBuffers::filled): on an error, or if the value
-    /// ends first, some may not be.
+    /// of the buffers the read filled: on an error, or if the value ends first, some may not be.
     ///
-    /// The default implementation reads each run of buffers and gaps of at most
-    /// [`max_read_gap`](ReadIntoBuffers::max_read_gap) bytes as one range with
-    /// [`get_partial_many_with_meta`](Self::get_partial_many_with_meta), and copies it into the
-    /// buffers. A store that reads straight into them (e.g. with vectored reads of a file) spares
-    /// that copy, and says so with [`ReadHints::reads_into`].
+    /// A store that implements this says so with [`reads_into`](Self::reads_into). The default
+    /// implementation returns [`StorageError::Unsupported`] without reading.
     ///
     /// # Errors
-    /// Returns a [`StorageError`] if the value ends before the buffers are filled or there is an
-    /// underlying storage error.
+    /// Returns [`StorageError::Unsupported`] if the store does not read into buffers (or not with
+    /// `options`, e.g. a conditional read), or another [`StorageError`] if the value ends before
+    /// the buffers are filled or there is an underlying storage error.
     fn read_into(
         &self,
         key: &StoreKey,
         offset: u64,
         buffers: &mut ReadIntoBuffers<'_, '_>,
+        options: &PartialReadOptions<'_>,
     ) -> Result<Option<PartialReadMeta>, StorageError> {
-        let ranges = read_into_ranges(buffers, offset);
-        let Some((bytes, meta)) = self.get_partial_many_with_meta(
-            key,
-            Box::new(ranges.clone().into_iter()),
-            &PartialReadOptions::default(),
-        )?
-        else {
-            return Ok(None);
-        };
-        put_bytes(bytes, buffers, &ranges)?;
-        Ok(Some(meta))
+        let _ = (key, offset, buffers, options);
+        Err(StorageError::Unsupported(
+            "reads into buffers are not supported by this store".to_string(),
+        ))
+    }
+
+    /// Returns `true` if [`read_into`](Self::read_into) and [`try_read_into`](Self::try_read_into)
+    /// read straight into the buffers, without a copy, and report the total size of the value.
+    ///
+    /// A reader may then read a value whose stored bytes are its decoded bytes straight into its
+    /// destination. A storage adapter returns the answer of the store it wraps only if it forwards
+    /// those methods. The default implementation returns `false`.
+    fn reads_into(&self) -> bool {
+        false
     }
 
     /// Read into `buffers` as [`read_into`](Self::read_into) does, but only if that does not wait
     /// for data I/O, as [`try_get_partial_many`](Self::try_get_partial_many) does.
     ///
     /// Returns [`TryRead::WouldBlock`], with the buffers possibly partly filled, if the read would
-    /// wait.
-    ///
-    /// The default implementation reads the runs of buffers with
-    /// [`try_get_partial_many`](Self::try_get_partial_many) and copies them into the buffers.
+    /// wait (or the store cannot tell for this read). The default implementation returns
+    /// [`TryRead::Unsupported`] without reading.
     ///
     /// # Errors
     /// Returns a [`StorageError`] as [`read_into`](Self::read_into) does.
@@ -138,22 +138,10 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         key: &StoreKey,
         offset: u64,
         buffers: &mut ReadIntoBuffers<'_, '_>,
+        options: &PartialReadOptions<'_>,
     ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
-        let ranges = read_into_ranges(buffers, offset);
-        let read = self.try_get_partial_many(
-            key,
-            Box::new(ranges.clone().into_iter()),
-            &PartialReadOptions::default(),
-        )?;
-        Ok(match read {
-            TryRead::Ready(None) => TryRead::Ready(None),
-            TryRead::Ready(Some((bytes, meta))) => {
-                put_bytes(bytes, buffers, &ranges)?;
-                TryRead::Ready(Some(meta))
-            }
-            TryRead::Unsupported => TryRead::Unsupported,
-            _ => TryRead::WouldBlock,
-        })
+        let _ = (key, offset, buffers, options);
+        Ok(TryRead::Unsupported)
     }
 
     /// Retrieve partial bytes from a single byte range for a store key.
@@ -198,54 +186,6 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
             ..Default::default()
         }
     }
-}
-
-/// The byte ranges of the runs of the unread `buffers` (read at `offset`): each starts after the
-/// gap before it, and ends before a gap longer than their
-/// [`max_read_gap`](ReadIntoBuffers::max_read_gap).
-fn read_into_ranges(buffers: &ReadIntoBuffers<'_, '_>, offset: u64) -> Vec<ByteRange> {
-    let max_read_gap = buffers.max_read_gap() as u64;
-    let mut ranges = Vec::new();
-    let (mut at, mut run) = (offset, None::<(u64, u64)>);
-    for (gap, len) in buffers.unread_parts() {
-        let start = at + gap;
-        run = match run {
-            Some((run_start, _)) if gap <= max_read_gap => Some((run_start, start + len)),
-            Some((run_start, run_end)) => {
-                ranges.push(ByteRange::FromStart(run_start, Some(run_end - run_start)));
-                Some((start, start + len))
-            }
-            None => Some((start, start + len)),
-        };
-        at = start + len;
-    }
-    if let Some((run_start, run_end)) = run {
-        ranges.push(ByteRange::FromStart(run_start, Some(run_end - run_start)));
-    }
-    ranges
-}
-
-/// Put the bytes read for `ranges`, the runs of `buffers`, into them, which they must fill.
-fn put_bytes(
-    mut bytes: SyncBytesIterator<'_>,
-    buffers: &mut ReadIntoBuffers<'_, '_>,
-    ranges: &[ByteRange],
-) -> Result<(), StorageError> {
-    for &range in ranges {
-        let bytes = bytes
-            .next()
-            .ok_or_else(|| StorageError::Other("a read read fewer ranges than asked".into()))??;
-        let ByteRange::FromStart(offset, Some(length)) = range else {
-            unreachable!("a range from the start of a length")
-        };
-        if bytes.len() as u64 != length {
-            return Err(InvalidByteRangeError::new(range, offset + bytes.len() as u64).into());
-        }
-        // The gap before the run, not read
-        let _ = buffers.skip_gap();
-        buffers.put_slice(&bytes);
-    }
-    Ok(())
 }
 
 /// Listable storage traits.

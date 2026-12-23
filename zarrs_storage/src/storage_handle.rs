@@ -64,8 +64,13 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         key: &StoreKey,
         offset: u64,
         buffers: &mut crate::ReadIntoBuffers<'_, '_>,
+        options: &PartialReadOptions<'_>,
     ) -> Result<Option<PartialReadMeta>, StorageError> {
-        self.0.read_into(key, offset, buffers)
+        self.0.read_into(key, offset, buffers, options)
+    }
+
+    fn reads_into(&self) -> bool {
+        self.0.reads_into()
     }
 
     fn try_read_into(
@@ -73,8 +78,9 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         key: &StoreKey,
         offset: u64,
         buffers: &mut crate::ReadIntoBuffers<'_, '_>,
+        options: &PartialReadOptions<'_>,
     ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
-        self.0.try_read_into(key, offset, buffers)
+        self.0.try_read_into(key, offset, buffers, options)
     }
 
     fn get_partial(
