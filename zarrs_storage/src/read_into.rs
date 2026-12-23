@@ -5,16 +5,15 @@ use std::mem::MaybeUninit;
 /// Buffers that a store reads one byte range of a value into, in order, skipping the bytes of
 /// the range between them (the gaps), without exposing their unwritten bytes as initialised.
 ///
-/// A store reads a gap of at most [`max_read_gap`](Self::max_read_gap) bytes with the buffers
-/// around it, discarding its bytes, or starts another read after it; it starts another read after
-/// a longer gap, [`skip_gap`](Self::skip_gap)ping it.
+/// A store reads a gap of at most [`max_read_gap`](Self::max_read_gap) bytes (by default none)
+/// with the buffers around it, discarding its bytes, or starts another read after it; it starts
+/// another read after a longer gap, [`skip_gap`](Self::skip_gap)ping it.
 ///
-/// Like [`std::io::BorrowedCursor`], a store reads the range into them with
+/// Like [`std::io::BorrowedCursor`], a store reads the range into them with the safe
 /// [`put_slice`](Self::put_slice), or with reads into [`unfilled_mut`](Self::unfilled_mut) followed
-/// by [`advance`](Self::advance), both of which are `unsafe`. The reader learns how much of the
-/// range was read from [`is_full`](Self::is_full): only the buffer bytes of the bytes read may be
-/// assumed initialised.
-#[derive(Debug)]
+/// by [`advance`](Self::advance), which are `unsafe`. The reader learns how much of the range was
+/// read from [`is_full`](Self::is_full): only the buffer bytes of the bytes read may be assumed
+/// initialised.
 pub struct ReadIntoBuffers<'a, 'b> {
     buffers: &'a mut [&'b mut [MaybeUninit<u8>]],
     /// The bytes of the range skipped before each buffer, if any are.
@@ -37,6 +36,17 @@ pub enum Unfilled<'s> {
     Fill(&'s mut [MaybeUninit<u8>]),
 }
 
+impl std::fmt::Debug for ReadIntoBuffers<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadIntoBuffers")
+            .field("buffers", &self.buffers.len())
+            .field("len", &self.len)
+            .field("filled", &self.read)
+            .field("max_read_gap", &self.max_read_gap)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
     /// Wrap `buffers`, which a range of their total length is read into.
     pub fn new(buffers: &'a mut [&'b mut [MaybeUninit<u8>]]) -> Self {
@@ -46,7 +56,8 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
     /// Wrap `buffers`, which a range is read into, skipping `gaps[i]` bytes before buffer `i`.
     ///
     /// # Panics
-    /// Panics if `gaps` is not empty and has another length than `buffers`.
+    /// Panics if `gaps` is not empty and has another length than `buffers`, or if the range is
+    /// longer than [`usize::MAX`] bytes.
     pub fn with_gaps(buffers: &'a mut [&'b mut [MaybeUninit<u8>]], gaps: &'a [usize]) -> Self {
         assert!(
             gaps.is_empty() || gaps.len() == buffers.len(),
@@ -54,8 +65,12 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
             gaps.len(),
             buffers.len()
         );
-        let len =
-            buffers.iter().map(|buffer| buffer.len()).sum::<usize>() + gaps.iter().sum::<usize>();
+        let len = buffers
+            .iter()
+            .map(|buffer| buffer.len())
+            .chain(gaps.iter().copied())
+            .try_fold(0usize, usize::checked_add)
+            .expect("a range of at most usize::MAX bytes");
         let mut buffers = Self {
             buffers,
             gaps,
@@ -63,14 +78,14 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
             offset: 0,
             read: 0,
             len,
-            max_read_gap: usize::MAX,
+            max_read_gap: 0,
         };
         buffers.skip_read();
         buffers
     }
 
     /// Read gaps of at most `max_read_gap` bytes with the buffers around them, and start another
-    /// read after a longer gap (by default, every gap is read).
+    /// read after a longer gap (by default, after every gap).
     #[must_use]
     pub const fn with_max_read_gap(mut self, max_read_gap: usize) -> Self {
         self.max_read_gap = max_read_gap;
@@ -126,8 +141,9 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
         self.read == self.len
     }
 
-    /// The unread bytes of each gap and buffer from the one being read, in order.
-    pub(crate) fn unread_parts(&self) -> impl Iterator<Item = (u64, u64)> + use<'_, 'a, 'b> {
+    /// The unread bytes of each gap and the buffer after it, from the one being read, in order:
+    /// where a store that reads with [`put_slice`](Self::put_slice) reads.
+    pub fn unread_parts(&self) -> impl Iterator<Item = (u64, u64)> + use<'_, 'a, 'b> {
         (self.index..self.buffers.len()).map(|index| {
             let (gap, len) = (self.gap(index), self.buffers[index].len());
             let read = if index == self.index { self.offset } else { 0 };

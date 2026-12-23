@@ -362,6 +362,8 @@ fn combine_read_hints(staging: ReadHints, target: ReadHints) -> ReadHints {
         .with_supports_conditional_read(
             staging.supports_conditional_read && target.supports_conditional_read,
         )
+        // Reads into buffers are not forwarded, so they copy
+        .with_reads_into(false)
 }
 
 impl<TStaging, TTarget> SyncReadableStorageTraits for DeferredWriteStorageAdapter<TStaging, TTarget>

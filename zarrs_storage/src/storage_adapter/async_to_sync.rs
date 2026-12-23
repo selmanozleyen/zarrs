@@ -119,7 +119,8 @@ impl<TStorage: ?Sized + AsyncReadableStorageTraits, TBlockOn: AsyncToSyncBlockOn
     }
 
     fn read_hints(&self) -> ReadHints {
-        self.storage.read_hints()
+        // Reads into buffers are not forwarded, so they copy
+        self.storage.read_hints().with_reads_into(false)
     }
 }
 

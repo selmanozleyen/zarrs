@@ -249,6 +249,9 @@ impl PageCacheReads {
         buffers: &mut ReadIntoBuffers<'_, '_>,
         offset: u64,
     ) -> std::io::Result<bool> {
+        if buffers.is_full() {
+            return Ok(true);
+        }
         let start = buffers.filled();
         let at = |buffers: &ReadIntoBuffers<'_, '_>| offset + (buffers.filled() - start) as u64;
         if self.0.load(Ordering::Relaxed) == NOWAIT {

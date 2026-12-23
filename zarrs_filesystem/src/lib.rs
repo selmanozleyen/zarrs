@@ -1303,7 +1303,7 @@ mod tests {
         let mut bytes = vec![MaybeUninit::<u8>::uninit(); 3000];
         let mut buffers: Vec<&mut [MaybeUninit<u8>]> = bytes.chunks_mut(2).collect();
         let gaps = vec![1; buffers.len()];
-        let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps);
+        let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(1);
         assert_eq!(cursor.len(), 4500);
         store.read_into(&key, 10, &mut cursor)?.ok_or("missing")?;
         assert!(cursor.is_full());
