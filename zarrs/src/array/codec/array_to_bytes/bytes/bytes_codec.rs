@@ -422,6 +422,15 @@ impl BytesCodecBound {
     }
 }
 
+/// Returns `true` if `codec` is a bound `bytes` codec whose encoded elements are its decoded
+/// elements (no byte swap).
+pub(crate) fn is_identity(codec: &dyn ArrayToBytesCodecTraits) -> bool {
+    codec
+        .as_any()
+        .downcast_ref::<BytesCodecBound>()
+        .is_some_and(|codec| codec.mode == DecodeMode::Passthrough)
+}
+
 impl ArrayCodecTraits for BytesCodecBound {
     fn as_any(&self) -> &dyn std::any::Any {
         self

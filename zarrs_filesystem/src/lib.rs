@@ -768,6 +768,38 @@ impl SyncFilesystemStore {
 }
 
 /// Read `byte_range` of `file` of `file_size` bytes, into a kept buffer of `buffers` if any.
+/// Check that `buffers` read at `offset` lie within a file of `file_size` bytes.
+#[cfg(target_os = "linux")]
+fn check_in_file(
+    buffers: &[&mut [std::mem::MaybeUninit<u8>]],
+    offset: u64,
+    file_size: u64,
+) -> Result<(), StorageError> {
+    let length: u64 = buffers.iter().map(|buffer| buffer.len() as u64).sum();
+    let range = ByteRange::FromStart(offset, Some(length));
+    if offset
+        .checked_add(length)
+        .is_some_and(|end| end <= file_size)
+    {
+        Ok(())
+    } else {
+        Err(InvalidByteRangeError::new(range, file_size).into())
+    }
+}
+
+/// Copy `bytes` into `buffers` in order, which they fill exactly.
+#[cfg(target_os = "linux")]
+fn copy_into(bytes: &[u8], buffers: &mut [&mut [std::mem::MaybeUninit<u8>]]) {
+    let mut rest = bytes;
+    for buffer in buffers.iter_mut() {
+        let (head, tail) = rest.split_at(buffer.len());
+        for (dst, &src) in buffer.iter_mut().zip(head) {
+            dst.write(src);
+        }
+        rest = tail;
+    }
+}
+
 fn read_range(
     buffers: Option<&Arc<ReadBuffers>>,
     file: &RandomAccessFile,
@@ -932,6 +964,61 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
             Box::new(out.into_iter()),
             PartialReadMeta::default().with_total_size(Some(handle.size)),
         ))))
+    }
+
+    /// Reads straight into the buffers with vectored reads on Linux, without
+    /// [direct I/O](FilesystemStoreOptions::direct_io).
+    #[cfg(target_os = "linux")]
+    fn read_into(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
+    ) -> Result<Option<()>, StorageError> {
+        if self.inner.options.direct_io {
+            let length = buffers.iter().map(|buffer| buffer.len() as u64).sum();
+            let Some(bytes) = self.get_partial(key, ByteRange::FromStart(offset, Some(length)))?
+            else {
+                return Ok(None);
+            };
+            copy_into(&bytes, buffers);
+            return Ok(Some(()));
+        }
+        let Some(handle) = self.open_or_cached(key)? else {
+            return Ok(None);
+        };
+        check_in_file(buffers, offset, handle.size)?;
+        page_cache::read_vectored(handle.fd, buffers, offset)?;
+        Ok(Some(()))
+    }
+
+    /// Serves reads into buffers of data in the page cache on Linux, as
+    /// [`try_get_partial_many`](Self::try_get_partial_many) does, with vectored reads.
+    #[cfg(target_os = "linux")]
+    fn try_read_into(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
+    ) -> Result<TryRead<Option<()>>, StorageError> {
+        if self.inner.options.direct_io
+            || (self.inner.handle_cache.is_none() && !self.inner.opens.opens())
+        {
+            return Ok(TryRead::Unsupported);
+        }
+        let handle = match self.try_open(key)? {
+            TryRead::Ready(Some(handle)) => handle,
+            TryRead::Ready(None) => return Ok(TryRead::Ready(None)),
+            _ => return Ok(TryRead::WouldBlock),
+        };
+        check_in_file(buffers, offset, handle.size)?;
+        Ok(
+            if handle.reads.read_vectored_at(handle.fd, buffers, offset)? {
+                TryRead::Ready(Some(()))
+            } else {
+                TryRead::WouldBlock
+            },
+        )
     }
 
     fn get_partial(

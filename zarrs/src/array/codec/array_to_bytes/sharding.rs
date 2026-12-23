@@ -204,6 +204,32 @@ fn compute_index_encoded_size(
     }
 }
 
+/// The encoded size of the index of a shard of `chunks_per_shard` encoded with `codec`.
+pub(crate) fn index_encoded_size(
+    codec: &ShardingCodecBound,
+    chunks_per_shard: &[NonZeroU64],
+) -> Result<u64, CodecError> {
+    compute_index_encoded_size(&codec.index_codecs, &sharding_index_shape(chunks_per_shard))
+}
+
+/// Decode and validate the `encoded_index` of a shard of `chunks_per_shard` encoded with `codec`:
+/// the offset and size of each of its subchunks in C order, `u64::MAX` for both if missing.
+pub(crate) fn decode_index_of(
+    codec: &ShardingCodecBound,
+    encoded_index: &[u8],
+    chunks_per_shard: &[NonZeroU64],
+    options: &CodecOptions,
+) -> Result<Vec<u64>, CodecError> {
+    decode_shard_index(
+        encoded_index,
+        &sharding_index_shape(chunks_per_shard),
+        &codec.index_codecs,
+        codec.index_location,
+        options,
+        &ComputeResources::default(),
+    )
+}
+
 /// Decode and validate a shard index.
 ///
 /// Returns an error if a subchunk span overflows or overlaps the shard index at the start of the shard.

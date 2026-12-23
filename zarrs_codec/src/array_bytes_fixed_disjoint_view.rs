@@ -613,6 +613,27 @@ impl<'a> ArrayBytesFixedDisjointView<'a> {
         Ok(())
     }
 
+    /// Return each contiguous region of the view, in C order, as a mutable slice of its (possibly
+    /// uninitialised) bytes, as [`for_each_region_mut`](Self::for_each_region_mut) passes them.
+    ///
+    /// # Safety
+    /// As for [`for_each_region_mut`](Self::for_each_region_mut).
+    ///
+    /// # Panics
+    /// Panics if an offset into the internal bytes reference exceeds [`usize::MAX`].
+    pub unsafe fn regions_mut(&mut self) -> Vec<&mut [MaybeUninit<u8>]> {
+        let length = self.runs.contiguous_elements_usize() * self.data_type_size;
+        if length == 0 {
+            return Vec::new();
+        }
+        self.runs
+            .iter()
+            // SAFETY: the regions of the view are disjoint from each other and from other views,
+            // and this view is borrowed mutably while they are live.
+            .map(|(index, _)| unsafe { self.region_mut(index, length) })
+            .collect()
+    }
+
     /// Fill the view with the fill value.
     ///
     /// # Errors

@@ -197,6 +197,7 @@ where
         storage,
         read_hints: storage.read_hints(),
         options,
+        raw: raw::layout(codecs, storage.read_hints()),
     };
 
     let cached = CachedReads::new(&reader);
@@ -231,6 +232,9 @@ where
         .concurrent_limit(decoders)
         .try_for_each(|index| -> Result<(), E> {
             let mut chunk = read(index)?;
+            if read_raw(&reader, &cached, &mut chunk)? {
+                return Ok(());
+            }
             let tried = cached.read(&mut chunk, &chunk_resources)?;
             if tried == Tried::Served {
                 return Ok(());
@@ -433,6 +437,8 @@ struct ChunkReader<'r> {
     storage: &'r Arc<dyn SyncReadableStorageTraits>,
     read_hints: ReadHints,
     options: &'r CodecOptions,
+    /// How the stored bytes of a chunk are its elements, if they are.
+    raw: Option<raw::Layout<'r>>,
 }
 
 /// The planned partial decode of a chunk.
@@ -634,6 +640,247 @@ fn decode_whole(
     Ok(())
 }
 
+/// Read `chunk` whole straight into its target if its stored bytes are its elements: first
+/// without waiting while the store serves such reads, then with waiting.
+///
+/// Returns `false` if the chunk is to be read as any other (e.g. it is missing, or its stored bytes
+/// are not its elements); its target may then be partly written.
+fn read_raw(
+    reader: &ChunkReader<'_>,
+    cached: &CachedReads<'_>,
+    chunk: &mut ChunkRead<'_>,
+) -> Result<bool, ChunkReadError> {
+    let Some(layout) = reader.raw else {
+        return Ok(false);
+    };
+    if !ChunkReader::covers(chunk.indexer.as_indexer(), &chunk.shape) {
+        return Ok(false);
+    }
+    let key = chunk.key.clone();
+    let storage = reader.storage.as_ref();
+    if cached.supported.load(Ordering::Relaxed) {
+        match raw::read(layout, storage, chunk, false, reader.options)
+            .map_err(|err| ChunkReadError::new(&key, err))?
+        {
+            raw::Read::Done => return Ok(true),
+            raw::Read::Other => return Ok(false),
+            raw::Read::Unsupported => cached.supported.store(false, Ordering::Relaxed),
+            raw::Read::WouldBlock => {}
+        }
+    }
+    match raw::read(layout, storage, chunk, true, reader.options)
+        .map_err(|err| ChunkReadError::new(&key, err))?
+    {
+        raw::Read::Done => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// Reads of chunks whose stored bytes are their elements, straight into their targets.
+mod raw {
+    use std::mem::MaybeUninit;
+    use std::num::NonZeroU64;
+
+    use zarrs_codec::{ArrayBytesTarget, CodecError, CodecOptions};
+    use zarrs_storage::byte_range::ByteRange;
+    use zarrs_storage::{
+        PartialReadOptions, ReadHints, StorageError, StoreKey, SyncReadableStorageTraits, TryRead,
+    };
+
+    use super::ChunkRead;
+    use crate::array::codec::CodecIoError;
+    use crate::array::codec::array_to_bytes::bytes::is_identity;
+    use crate::array::codec::array_to_bytes::sharding::{
+        ShardingCodecBound, ShardingIndexLocation, decode_index_of, index_encoded_size,
+    };
+    use crate::array::{ArraySubset, CodecChainBound};
+
+    /// How the stored bytes of a chunk are its elements.
+    #[derive(Clone, Copy)]
+    pub(super) enum Layout<'c> {
+        /// The stored bytes of a chunk are its elements.
+        Chunk,
+        /// A chunk is a shard of subchunks whose stored bytes are their elements.
+        Shard(&'c ShardingCodecBound),
+    }
+
+    /// How the stored bytes of a chunk encoded with `codecs` are its elements, if they are and a
+    /// store with `hints` reads them so.
+    ///
+    /// A shard is read with a request for its index and others for its subchunks, so not from a
+    /// store with conditional reads, which the reads of a shard that may change use to see one
+    /// version of it.
+    pub(super) fn layout(codecs: &CodecChainBound, hints: ReadHints) -> Option<Layout<'_>> {
+        let raw = |codecs: &CodecChainBound| {
+            codecs.array_to_array_codecs().is_empty()
+                && codecs.bytes_to_bytes_codecs().is_empty()
+                && is_identity(codecs.array_to_bytes_codec().as_ref())
+        };
+        if raw(codecs) {
+            return Some(Layout::Chunk);
+        }
+        if !codecs.array_to_array_codecs().is_empty() || !codecs.bytes_to_bytes_codecs().is_empty()
+        {
+            return None;
+        }
+        let sharding = codecs
+            .array_to_bytes_codec()
+            .as_any()
+            .downcast_ref::<ShardingCodecBound>()?;
+        (raw(&sharding.inner_codecs) && !hints.supports_conditional_read)
+            .then_some(Layout::Shard(sharding))
+    }
+
+    /// The end of a raw read.
+    pub(super) enum Read {
+        /// The chunk is read into its target.
+        Done,
+        /// The chunk is to be read as any other: it is missing, or not laid out as expected.
+        Other,
+        /// A read would wait.
+        WouldBlock,
+        /// The store never serves a read without waiting.
+        Unsupported,
+    }
+
+    /// Read `chunk`, laid out as `layout`, whole into its target, with waiting if `wait`.
+    pub(super) fn read(
+        layout: Layout<'_>,
+        storage: &dyn SyncReadableStorageTraits,
+        chunk: &mut ChunkRead<'_>,
+        wait: bool,
+        options: &CodecOptions,
+    ) -> Result<Read, CodecIoError> {
+        let key = &chunk.key;
+        let shape = &chunk.shape;
+        let ArrayBytesTarget::Fixed(view) = &mut chunk.target else {
+            return Ok(Read::Other);
+        };
+        let elements: u64 = shape.iter().map(|extent| extent.get()).product();
+        if view.num_elements() != elements {
+            return Ok(Read::Other);
+        }
+        let element_size = view.data_type_size() as u64;
+        match layout {
+            Layout::Chunk => {
+                // SAFETY: each region is written whole by the read, or the read fails
+                let mut buffers = unsafe { view.regions_mut() };
+                Ok(io(storage, key, 0, &mut buffers, wait)?)
+            }
+            Layout::Shard(codec) => {
+                let inner = &codec.subchunk_shape;
+                if inner.len() != shape.len()
+                    || std::iter::zip(shape, inner).any(|(s, i)| s.get() % i.get() != 0)
+                {
+                    return Ok(Read::Other);
+                }
+                let per_shard: Vec<NonZeroU64> = std::iter::zip(shape, inner)
+                    .map(|(s, i)| NonZeroU64::new(s.get() / i.get()).expect("non-zero"))
+                    .collect();
+                let index_size = index_encoded_size(codec, &per_shard)?;
+                let range = match codec.index_location {
+                    ShardingIndexLocation::Start => ByteRange::FromStart(0, Some(index_size)),
+                    ShardingIndexLocation::End => ByteRange::Suffix(index_size),
+                };
+                let index = if wait {
+                    match storage.get_partial(key, range)? {
+                        Some(bytes) => bytes,
+                        None => return Ok(Read::Other),
+                    }
+                } else {
+                    match storage.try_get_partial_many(
+                        key,
+                        Box::new([range].into_iter()),
+                        &PartialReadOptions::default(),
+                    )? {
+                        TryRead::Ready(None) => return Ok(Read::Other),
+                        TryRead::Ready(Some((mut bytes, _))) => {
+                            bytes.next().expect("one byte range")?
+                        }
+                        TryRead::Unsupported => return Ok(Read::Unsupported),
+                        _ => return Ok(Read::WouldBlock),
+                    }
+                };
+                let entries = decode_index_of(codec, &index, &per_shard, options)?;
+                // The elements of a whole chunk are in C order, whatever the shape of the view
+                let shape_u64: Vec<u64> = shape.iter().map(|extent| extent.get()).collect();
+                let Some(view) = view.reshaped(&shape_u64) else {
+                    return Ok(Read::Other);
+                };
+                let inner_u64: Vec<u64> = inner.iter().map(|extent| extent.get()).collect();
+                let inner_bytes = inner_u64.iter().product::<u64>() * element_size;
+                let fill_value = codec.fill_value.as_ne_bytes();
+                let mut stored = Vec::new();
+                for (index, &[offset, size]) in entries.as_chunks::<2>().0.iter().enumerate() {
+                    let mut start = vec![0; inner_u64.len()];
+                    let mut rest = index as u64;
+                    for dim in (0..inner_u64.len()).rev() {
+                        start[dim] = rest % per_shard[dim].get() * inner_u64[dim];
+                        rest /= per_shard[dim].get();
+                    }
+                    let subset = ArraySubset::new_with_start_shape(start, &inner_u64)
+                        .map_err(|err| CodecError::Other(err.to_string()))?;
+                    // SAFETY: the subchunks of a shard are disjoint
+                    let mut subview = unsafe { view.subdivide(subset) }
+                        .map_err(|err| CodecError::Other(err.to_string()))?;
+                    if (offset, size) == (u64::MAX, u64::MAX) {
+                        subview.fill(fill_value).map_err(CodecError::from)?;
+                    } else if size == inner_bytes {
+                        stored.push((offset, subview));
+                    } else {
+                        return Ok(Read::Other);
+                    }
+                }
+                stored.sort_by_key(|(offset, _)| *offset);
+                // Read the subchunks stored back to back in one vectored read each
+                let mut first = 0;
+                while first < stored.len() {
+                    let start = stored[first].0;
+                    let mut end = start + inner_bytes;
+                    let mut last = first + 1;
+                    while last < stored.len() && stored[last].0 == end {
+                        end += inner_bytes;
+                        last += 1;
+                    }
+                    let mut buffers: Vec<&mut [MaybeUninit<u8>]> = stored[first..last]
+                        .iter_mut()
+                        // SAFETY: each region is written whole by the read, or the read fails
+                        .flat_map(|(_, subview)| unsafe { subview.regions_mut() })
+                        .collect();
+                    match io(storage, key, start, &mut buffers, wait)? {
+                        Read::Done => {}
+                        other => return Ok(other),
+                    }
+                    first = last;
+                }
+                Ok(Read::Done)
+            }
+        }
+    }
+
+    /// Read `key` at `offset` into `buffers`, with waiting if `wait`.
+    fn io(
+        storage: &dyn SyncReadableStorageTraits,
+        key: &StoreKey,
+        offset: u64,
+        buffers: &mut [&mut [MaybeUninit<u8>]],
+        wait: bool,
+    ) -> Result<Read, StorageError> {
+        if wait {
+            return Ok(match storage.read_into(key, offset, buffers)? {
+                Some(()) => Read::Done,
+                None => Read::Other,
+            });
+        }
+        Ok(match storage.try_read_into(key, offset, buffers)? {
+            TryRead::Ready(Some(())) => Read::Done,
+            TryRead::Ready(None) => Read::Other,
+            TryRead::Unsupported => Read::Unsupported,
+            _ => Read::WouldBlock,
+        })
+    }
+}
+
 /// The two-step read of many chunks: each chunk on a reader thread, its larger decode steps on
 /// Rayon.
 #[cfg(all(feature = "async", not(target_arch = "wasm32")))]
@@ -769,6 +1016,9 @@ mod two_step {
         storage: &Arc<ReaderStorage>,
         resources: &Resources,
     ) -> Result<(), ChunkReadError> {
+        if super::read_raw(reader, cached, chunk)? {
+            return Ok(());
+        }
         let tried = try_chunk(reader, cached, chunk, resources)
             .map_err(|err| ChunkReadError::new(&chunk.key, err))?;
         if tried == Tried::Served {
