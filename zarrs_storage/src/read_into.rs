@@ -2,70 +2,103 @@
 
 use std::mem::MaybeUninit;
 
-/// Buffers that a store reads one byte range of a value into, in order, without exposing their
-/// unwritten bytes as initialised.
+/// Buffers that a store reads one byte range of a value into, in order, skipping the bytes of
+/// the range between them, without exposing their unwritten bytes as initialised.
 ///
-/// Like [`std::io::BorrowedCursor`], a store fills them with initialised bytes with
+/// Like [`std::io::BorrowedCursor`], a store reads the range into them with
 /// [`put_slice`](Self::put_slice), or with reads into [`unfilled_mut`](Self::unfilled_mut) followed
-/// by [`advance`](Self::advance), both of which are `unsafe`. The reader learns how many bytes
-/// were written from [`filled`](Self::filled): only those may be assumed initialised.
+/// by [`advance`](Self::advance), both of which are `unsafe`. The reader learns how much of the
+/// range was read from [`is_full`](Self::is_full): only the buffer bytes of the bytes read may be
+/// assumed initialised.
 #[derive(Debug)]
 pub struct ReadIntoBuffers<'a, 'b> {
     buffers: &'a mut [&'b mut [MaybeUninit<u8>]],
-    /// The buffer being filled.
+    /// The bytes of the range skipped before each buffer, if any are.
+    gaps: &'a [usize],
+    /// The buffer whose gap or bytes are being read.
     index: usize,
-    /// The filled bytes of the buffer being filled.
+    /// The bytes of the gap and the buffer being read that are read.
     offset: usize,
-    filled: usize,
+    read: usize,
     len: usize,
 }
 
+/// A part of the unread bytes of [`ReadIntoBuffers`].
+#[derive(Debug)]
+pub enum Unfilled<'s> {
+    /// Bytes of the range to skip: to read and discard.
+    Skip(usize),
+    /// Bytes of the range to read into this buffer.
+    Fill(&'s mut [MaybeUninit<u8>]),
+}
+
 impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
-    /// Wrap `buffers`, none of whose bytes are filled.
+    /// Wrap `buffers`, which a range of their total length is read into.
     pub fn new(buffers: &'a mut [&'b mut [MaybeUninit<u8>]]) -> Self {
-        let len = buffers.iter().map(|buffer| buffer.len()).sum();
+        Self::with_gaps(buffers, &[])
+    }
+
+    /// Wrap `buffers`, which a range is read into, skipping `gaps[i]` bytes before buffer `i`.
+    ///
+    /// # Panics
+    /// Panics if `gaps` is not empty and has another length than `buffers`.
+    pub fn with_gaps(buffers: &'a mut [&'b mut [MaybeUninit<u8>]], gaps: &'a [usize]) -> Self {
+        assert!(
+            gaps.is_empty() || gaps.len() == buffers.len(),
+            "{} gaps for {} buffers",
+            gaps.len(),
+            buffers.len()
+        );
+        let len =
+            buffers.iter().map(|buffer| buffer.len()).sum::<usize>() + gaps.iter().sum::<usize>();
         let mut buffers = Self {
             buffers,
+            gaps,
             index: 0,
             offset: 0,
-            filled: 0,
+            read: 0,
             len,
         };
-        buffers.skip_full();
+        buffers.skip_read();
         buffers
     }
 
-    /// The bytes of all the buffers.
+    /// The bytes of the range: of the buffers and the gaps between them.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
 
-    /// Returns `true` if the buffers hold no bytes.
+    /// Returns `true` if the range is empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// The bytes filled, from the start of the first buffer.
+    /// The bytes of the range read.
     #[must_use]
     pub const fn filled(&self) -> usize {
-        self.filled
+        self.read
     }
 
-    /// The bytes not yet filled.
+    /// The bytes of the range not yet read.
     #[must_use]
     pub const fn remaining(&self) -> usize {
-        self.len - self.filled
+        self.len - self.read
     }
 
-    /// Returns `true` if every byte is filled.
+    /// Returns `true` if all of the range is read.
     #[must_use]
     pub const fn is_full(&self) -> bool {
-        self.filled == self.len
+        self.read == self.len
     }
 
-    /// Fill the next `bytes.len()` bytes with `bytes`.
+    /// The bytes skipped before buffer `index`.
+    fn gap(&self, index: usize) -> usize {
+        self.gaps.get(index).copied().unwrap_or(0)
+    }
+
+    /// Read the next `bytes.len()` bytes of the range from `bytes`.
     ///
     /// # Panics
     /// Panics if `bytes` is longer than the [`remaining`](Self::remaining) bytes.
@@ -77,46 +110,54 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
             self.remaining()
         );
         while !bytes.is_empty() {
-            let buffer = &mut self.buffers[self.index][self.offset..];
-            let n = buffer.len().min(bytes.len());
-            let (head, tail) = bytes.split_at(n);
-            // SAFETY: `buffer` has at least `n` writable bytes, which do not overlap `head`
-            unsafe {
-                std::ptr::copy_nonoverlapping(head.as_ptr(), buffer.as_mut_ptr().cast::<u8>(), n);
-            }
-            bytes = tail;
+            let gap = self.gap(self.index);
+            let n = if self.offset < gap {
+                (gap - self.offset).min(bytes.len())
+            } else {
+                let buffer = &mut self.buffers[self.index][self.offset - gap..];
+                let n = buffer.len().min(bytes.len());
+                // SAFETY: `buffer` has at least `n` writable bytes, which do not overlap `bytes`
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        buffer.as_mut_ptr().cast::<u8>(),
+                        n,
+                    );
+                }
+                n
+            };
+            bytes = &bytes[n..];
             self.advance_unchecked(n);
         }
     }
 
-    /// The unfilled bytes, in order: the rest of the buffer being filled, then the buffers after
-    /// it.
+    /// The unread bytes of the range, in order: the rest of the gap or buffer being read, then the
+    /// gaps and buffers after it.
     ///
     /// # Safety
-    /// The caller must not write uninitialised bytes to them: they may hold initialised bytes that
-    /// the owner of the buffers relies on.
-    pub unsafe fn unfilled_mut(
-        &mut self,
-    ) -> impl Iterator<Item = &mut [MaybeUninit<u8>]> + use<'_, 'a, 'b> {
-        let offset = self.offset;
+    /// The caller must not write uninitialised bytes to the buffers: they may hold initialised
+    /// bytes that the owner of the buffers relies on.
+    pub unsafe fn unfilled_mut(&mut self) -> impl Iterator<Item = Unfilled<'_>> + use<'_, 'a, 'b> {
+        let (first, offset, gaps) = (self.index, self.offset, self.gaps);
         self.buffers
-            .get_mut(self.index..)
-            .unwrap_or_default()
             .iter_mut()
             .enumerate()
-            .map(move |(i, buffer)| {
-                if i == 0 {
-                    &mut buffer[offset..]
-                } else {
-                    &mut buffer[..]
-                }
+            .skip(first)
+            .flat_map(move |(index, buffer)| {
+                let gap = gaps.get(index).copied().unwrap_or(0);
+                let read = if index == first { offset } else { 0 };
+                let skip = gap.saturating_sub(read);
+                let buffer = &mut buffer[read.saturating_sub(gap)..];
+                let skip = (skip > 0).then_some(Unfilled::Skip(skip));
+                let fill = (!buffer.is_empty()).then_some(Unfilled::Fill(buffer));
+                skip.into_iter().chain(fill)
             })
     }
 
-    /// Mark the next `n` unfilled bytes filled.
+    /// Mark the next `n` bytes of the range read.
     ///
     /// # Safety
-    /// The next `n` unfilled bytes must be initialised, e.g. written by a read into
+    /// The bytes of the buffers among them must be initialised, e.g. written by a read into
     /// [`unfilled_mut`](Self::unfilled_mut).
     ///
     /// # Panics
@@ -124,29 +165,28 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
     pub unsafe fn advance(&mut self, n: usize) {
         assert!(
             n <= self.remaining(),
-            "{n} bytes filled in buffers with {} bytes remaining",
+            "{n} bytes read into buffers with {} bytes remaining",
             self.remaining()
         );
         self.advance_unchecked(n);
     }
 
-    /// Mark the next `n` (at most the remaining) unfilled bytes filled.
+    /// Mark the next `n` (at most the remaining) bytes of the range read.
     fn advance_unchecked(&mut self, mut n: usize) {
-        self.filled += n;
+        self.read += n;
         while n > 0 {
-            let step = (self.buffers[self.index].len() - self.offset).min(n);
+            let segment = self.gap(self.index) + self.buffers[self.index].len();
+            let step = (segment - self.offset).min(n);
             self.offset += step;
             n -= step;
-            self.skip_full();
+            self.skip_read();
         }
     }
 
-    /// Move past the buffers that are filled.
-    fn skip_full(&mut self) {
-        while self
-            .buffers
-            .get(self.index)
-            .is_some_and(|buffer| self.offset == buffer.len())
+    /// Move past the gaps and buffers that are read.
+    fn skip_read(&mut self) {
+        while self.index < self.buffers.len()
+            && self.offset == self.gap(self.index) + self.buffers[self.index].len()
         {
             self.index += 1;
             self.offset = 0;
@@ -158,6 +198,16 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
 mod tests {
     use super::*;
 
+    fn lens(cursor: &mut ReadIntoBuffers<'_, '_>) -> Vec<(bool, usize)> {
+        // SAFETY: nothing is written
+        unsafe { cursor.unfilled_mut() }
+            .map(|unfilled| match unfilled {
+                Unfilled::Skip(n) => (false, n),
+                Unfilled::Fill(buffer) => (true, buffer.len()),
+            })
+            .collect()
+    }
+
     #[test]
     fn read_into_buffers_fill_in_order() {
         let mut a = [MaybeUninit::<u8>::uninit(); 3];
@@ -167,15 +217,18 @@ mod tests {
         let mut cursor = ReadIntoBuffers::new(&mut buffers);
         assert_eq!((cursor.len(), cursor.remaining()), (7, 7));
         cursor.put_slice(&[1, 2]);
-        // SAFETY: only initialised bytes are written
-        let unfilled: Vec<usize> = unsafe { cursor.unfilled_mut() }.map(|b| b.len()).collect();
-        assert_eq!(unfilled, [1, 0, 4]);
+        assert_eq!(lens(&mut cursor), [(true, 1), (true, 4)]);
         {
             // SAFETY: only initialised bytes are written
             let mut unfilled = unsafe { cursor.unfilled_mut() };
-            unfilled.next().unwrap()[0].write(3);
-            unfilled.next();
-            unfilled.next().unwrap()[0].write(4);
+            let Some(Unfilled::Fill(rest)) = unfilled.next() else {
+                panic!()
+            };
+            rest[0].write(3);
+            let Some(Unfilled::Fill(rest)) = unfilled.next() else {
+                panic!()
+            };
+            rest[0].write(4);
         }
         // SAFETY: the next two bytes were written
         unsafe { cursor.advance(2) };
@@ -188,6 +241,31 @@ mod tests {
             .map(|byte| unsafe { byte.assume_init() })
             .collect();
         assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn read_into_buffers_skip_gaps() {
+        let mut a = [MaybeUninit::<u8>::uninit(); 2];
+        let mut b = [MaybeUninit::<u8>::uninit(); 2];
+        let mut buffers: [&mut [MaybeUninit<u8>]; 2] = [&mut a, &mut b];
+        let gaps = [1, 3];
+        let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps);
+        assert_eq!(cursor.len(), 8);
+        assert_eq!(
+            lens(&mut cursor),
+            [(false, 1), (true, 2), (false, 3), (true, 2)]
+        );
+        cursor.put_slice(&[0, 1, 2, 0]);
+        assert_eq!(lens(&mut cursor), [(false, 2), (true, 2)]);
+        cursor.put_slice(&[0, 0, 3, 4]);
+        assert!(cursor.is_full());
+        // SAFETY: every byte is filled
+        let bytes: Vec<u8> = a
+            .iter()
+            .chain(&b)
+            .map(|byte| unsafe { byte.assume_init() })
+            .collect();
+        assert_eq!(bytes, [1, 2, 3, 4]);
     }
 
     #[test]

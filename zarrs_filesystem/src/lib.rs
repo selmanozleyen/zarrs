@@ -1299,6 +1299,24 @@ mod tests {
             assert_eq!(bytes, data[7..4007]);
         }
         assert!(read(&store, &key, 4995, 10, true).is_err());
+        // 1500 buffers of 2 bytes, each after a gap of 1 byte
+        let mut bytes = vec![MaybeUninit::<u8>::uninit(); 3000];
+        let mut buffers: Vec<&mut [MaybeUninit<u8>]> = bytes.chunks_mut(2).collect();
+        let gaps = vec![1; buffers.len()];
+        let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps);
+        assert_eq!(cursor.len(), 4500);
+        store.read_into(&key, 10, &mut cursor)?.ok_or("missing")?;
+        assert!(cursor.is_full());
+        // SAFETY: every byte is filled
+        let bytes: Vec<u8> = bytes
+            .iter()
+            .map(|byte| unsafe { byte.assume_init() })
+            .collect();
+        let expected: Vec<u8> = data[10..4510]
+            .chunks_exact(3)
+            .flat_map(|run| [run[1], run[2]])
+            .collect();
+        assert_eq!(bytes, expected);
         assert!(read(&store, &StoreKey::new("b")?, 0, 10, true)?.is_none());
         Ok(())
     }

@@ -31,7 +31,7 @@ pub mod multipart;
 mod node_name;
 mod node_path;
 mod partial_read;
-mod read_into;
+pub mod read_into;
 pub mod storage_adapter;
 mod storage_handle;
 mod storage_sync;

@@ -232,7 +232,7 @@ where
         .concurrent_limit(decoders)
         .try_for_each(|index| -> Result<(), E> {
             let mut chunk = read(index)?;
-            if read_raw(&reader, &cached, &mut chunk)? {
+            if read_raw(&reader, &cached, &mut chunk, &chunk_resources)? {
                 return Ok(());
             }
             let tried = cached.read(&mut chunk, &chunk_resources)?;
@@ -640,8 +640,9 @@ fn decode_whole(
     Ok(())
 }
 
-/// Read `chunk` whole straight into its target if its stored bytes are its elements: first
-/// without waiting while the store serves such reads, then with waiting.
+/// Read the selection of `chunk` straight into its target if its stored bytes are its elements:
+/// first without waiting while the store serves such reads, then with waiting, the ranges of each
+/// read coalesced as for any other read.
 ///
 /// Returns `false` if the chunk is to be read as any other (e.g. it is missing, or its stored bytes
 /// are not its elements); its target may then be partly written.
@@ -649,37 +650,64 @@ fn read_raw(
     reader: &ChunkReader<'_>,
     cached: &CachedReads<'_>,
     chunk: &mut ChunkRead<'_>,
+    resources: &Resources,
 ) -> Result<bool, ChunkReadError> {
     let Some(layout) = reader.raw else {
         return Ok(false);
     };
-    if !ChunkReader::covers(chunk.indexer.as_indexer(), &chunk.shape) {
-        return Ok(false);
-    }
     let key = chunk.key.clone();
     let storage = reader.storage.as_ref();
+    let hints = reader.read_hints;
+    let max_gap =
+        |coalescing: Option<zarrs_storage::ReadCoalescing>| coalescing.map_or(0, |c| c.max_gap);
+    let mut tried = Tried::Unsupported;
     if cached.supported.load(Ordering::Relaxed) {
-        match raw::read(layout, reader.codecs, storage, chunk, false, reader.options)
-            .map_err(|err| ChunkReadError::new(&key, err))?
+        // Coalesced as the store hints, as any read that does not wait
+        let gap = max_gap(hints.coalescing);
+        match raw::read(
+            layout,
+            reader.codecs,
+            storage,
+            chunk,
+            false,
+            gap,
+            reader.options,
+        )
+        .map_err(|err| ChunkReadError::new(&key, err))?
         {
             raw::Read::Done => return Ok(true),
             raw::Read::Other => return Ok(false),
             raw::Read::Unsupported => cached.supported.store(false, Ordering::Relaxed),
-            raw::Read::WouldBlock => {}
+            raw::Read::WouldBlock => tried = Tried::WouldBlock,
         }
     }
-    match raw::read(layout, reader.codecs, storage, chunk, true, reader.options)
-        .map_err(|err| ChunkReadError::new(&key, err))?
+    let resources = tried.resources(resources, hints);
+    let gap = max_gap(super::coalesce::effective_read_coalescing(
+        &resources,
+        hints.coalescing,
+    ));
+    match raw::read(
+        layout,
+        reader.codecs,
+        storage,
+        chunk,
+        true,
+        gap,
+        reader.options,
+    )
+    .map_err(|err| ChunkReadError::new(&key, err))?
     {
         raw::Read::Done => Ok(true),
         raw::Read::Other | raw::Read::WouldBlock | raw::Read::Unsupported => Ok(false),
     }
 }
 
-/// Reads of chunks whose stored bytes are their elements, straight into their targets.
+/// Reads of selections of chunks whose stored bytes are their elements, straight into their
+/// targets.
 mod raw {
     use std::mem::MaybeUninit;
     use std::num::NonZeroU64;
+    use std::ops::Range;
 
     use zarrs_codec::{
         ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayCodecTraits, ArrayToBytesCodecTraits,
@@ -691,17 +719,18 @@ mod raw {
         SyncReadableStorageTraits, TryRead,
     };
 
-    use super::ChunkRead;
+    use super::{ChunkRead, PreparedSlot};
+    use crate::array::CodecChainBound;
     use crate::array::codec::CodecIoError;
     use crate::array::codec::array_to_bytes::sharding::{
-        ShardingCodecBound, ShardingIndexLocation, decode_index_of, index_encoded_size,
+        PreparedShardIndex, ShardingCodecBound, ShardingIndexLocation, decode_index_of,
+        index_encoded_size, prepared_shard, prepared_shard_index,
     };
     use crate::array::codec::planned_partial_decoder::fixed_decoded_elem_size;
-    use crate::array::{ArraySubset, CodecChainBound};
 
-    /// The shortest contiguous region of a target read into as a buffer of its own, unless it is
-    /// the only one: shorter regions make reads of many small buffers, slower than a copy.
-    const MIN_REGION_LEN: usize = 256;
+    /// The fewest bytes on average of the buffers of a read: reads of many shorter buffers (e.g.
+    /// of a selection of single columns) are slower than a read and a copy.
+    const MIN_BUFFER_LEN: u64 = 256;
 
     /// How the stored bytes of a chunk may be its elements.
     #[derive(Clone, Copy)]
@@ -740,7 +769,7 @@ mod raw {
 
     /// The end of a raw read.
     pub(super) enum Read {
-        /// The chunk is read into its target.
+        /// The selection is read into its target.
         Done,
         /// The chunk is to be read as any other: it is missing, its stored bytes are not its
         /// elements, or they are not as expected.
@@ -751,182 +780,440 @@ mod raw {
         Unsupported,
     }
 
-    /// Read `chunk`, encoded with `codecs` laid out as `layout`, whole into its target, with
-    /// waiting if `wait`.
+    /// Selected bytes of a chunk: where they are stored (`None` if in a missing subchunk, so the
+    /// fill value) and where they go among the bytes of the target, in C order.
+    #[derive(Clone, Copy, Debug)]
+    struct Piece {
+        stored: Option<u64>,
+        target: u64,
+        len: u64,
+    }
+
+    /// What the reads of a stored chunk must find.
+    #[derive(Clone, Copy)]
+    enum Expect {
+        /// A value of this size.
+        Size(u64),
+        /// A shard, of this size if known, whose subchunks lie between its index and its end.
+        Shard {
+            index_size: u64,
+            location: ShardingIndexLocation,
+            size: Option<u64>,
+        },
+    }
+
+    impl Expect {
+        /// Whether a read of `range` of a value of `size` finds what it must.
+        fn holds(self, size: Option<u64>, range: Range<u64>) -> bool {
+            let Some(size) = size else {
+                return false;
+            };
+            match self {
+                Self::Size(expected) => size == expected && range.end <= size,
+                Self::Shard {
+                    index_size,
+                    location,
+                    size: expected,
+                } => {
+                    let data = data_region(index_size, location, size);
+                    expected.is_none_or(|expected| expected == size)
+                        && data.start <= range.start
+                        && range.end <= data.end
+                }
+            }
+        }
+    }
+
+    /// The bytes of a shard of `size` that its subchunks lie in.
+    fn data_region(index_size: u64, location: ShardingIndexLocation, size: u64) -> Range<u64> {
+        match location {
+            ShardingIndexLocation::Start => index_size..size,
+            ShardingIndexLocation::End => 0..size.saturating_sub(index_size),
+        }
+    }
+
+    /// Read the selection of `chunk`, encoded with `codecs` laid out as `layout`, into its
+    /// target, with waiting if `wait`, coalescing ranges at most `max_gap` bytes apart.
     pub(super) fn read(
         layout: Layout<'_>,
         codecs: &CodecChainBound,
         storage: &dyn SyncReadableStorageTraits,
         chunk: &mut ChunkRead<'_>,
         wait: bool,
+        max_gap: u64,
         options: &CodecOptions,
     ) -> Result<Read, CodecIoError> {
-        let key = &chunk.key;
-        let shape = &chunk.shape;
-        let ArrayBytesTarget::Fixed(view) = &mut chunk.target else {
+        let ChunkRead {
+            key,
+            shape,
+            indexer,
+            target,
+            prepared,
+        } = chunk;
+        let ArrayBytesTarget::Fixed(view) = target else {
             return Ok(Read::Other);
         };
-        let elements: u64 = shape.iter().map(|extent| extent.get()).product();
-        if view.num_elements() != elements
-            || fixed_decoded_elem_size(codecs.data_type()) != Some(view.data_type_size() as u64)
+        let indexer = indexer.as_indexer();
+        let element_size = view.data_type_size();
+        if indexer.is_empty()
+            || view.num_elements() != indexer.len()
+            || fixed_decoded_elem_size(codecs.data_type()) != Some(element_size as u64)
         {
             return Ok(Read::Other);
         }
+        let shape_u64: Vec<u64> = shape.iter().map(|extent| extent.get()).collect();
+        // The selected bytes, in the order of the elements of the target
+        let ranges = indexer
+            .iter_contiguous_byte_ranges(&shape_u64, element_size)
+            .map_err(|err| CodecError::Other(err.to_string()))?;
         match layout {
             Layout::Chunk => {
-                if !codecs.is_decode_passthrough(shape)? || !long_regions(view) {
+                if !codecs.is_decode_passthrough(shape)? {
                     return Ok(Read::Other);
                 }
-                let expected = elements * view.data_type_size() as u64;
-                // SAFETY: the regions are only filled through `ReadIntoBuffers`, and the chunk is
-                // read only if all of them are
-                let mut regions = unsafe { view.regions_mut() };
-                match io(storage, key, 0, &mut regions, wait)? {
-                    Ok(meta) if meta.total_size == Some(expected) => Ok(Read::Done),
-                    Ok(_) => Ok(Read::Other),
+                let mut target = 0;
+                let pieces = ranges
+                    .map(|range| {
+                        let piece = Piece {
+                            stored: Some(range.start),
+                            target,
+                            len: range.end - range.start,
+                        };
+                        target += piece.len;
+                        piece
+                    })
+                    .collect();
+                let size = shape_u64.iter().product::<u64>() * element_size as u64;
+                read_pieces(
+                    storage,
+                    key,
+                    view,
+                    pieces,
+                    Expect::Size(size),
+                    &[],
+                    wait,
+                    max_gap,
+                )
+            }
+            Layout::Shard(codec) => {
+                let shard = Shard {
+                    codec,
+                    key,
+                    shape,
+                    element_size: element_size as u64,
+                };
+                match shard.pieces(storage, ranges, *prepared, wait, options)? {
+                    Ok((pieces, expect)) => {
+                        let fill_value = codec.fill_value.as_ne_bytes();
+                        read_pieces(
+                            storage, key, view, pieces, expect, fill_value, wait, max_gap,
+                        )
+                    }
                     Err(read) => Ok(read),
                 }
             }
-            Layout::Shard(codec) => read_shard(codec, storage, key, shape, view, wait, options),
         }
     }
 
-    /// Whether the contiguous regions of `view` are long enough to read into as buffers.
-    fn long_regions(view: &ArrayBytesFixedDisjointView<'_>) -> bool {
-        let region = view.contiguous_bytes_len();
-        region >= MIN_REGION_LEN
-            || region as u64 == view.num_elements() * view.data_type_size() as u64
+    /// A shard whose subchunks' stored bytes may be their elements.
+    struct Shard<'s> {
+        codec: &'s ShardingCodecBound,
+        key: &'s StoreKey,
+        shape: &'s [NonZeroU64],
+        element_size: u64,
     }
 
-    /// Read the shard `key` of `shape`, encoded with `codec`, whole into `view`, with waiting if
-    /// `wait`: its index, then each run of subchunks stored back to back with one vectored read.
-    #[allow(clippy::wildcard_enum_match_arm)]
-    fn read_shard(
-        codec: &ShardingCodecBound,
+    impl Shard<'_> {
+        /// Where the selected `ranges` of the bytes of the shard, as if it were stored as its
+        /// elements, are stored, from its index (that kept in `slot`, else read and then kept),
+        /// and what the reads of them must find.
+        #[allow(clippy::wildcard_enum_match_arm)]
+        fn pieces(
+            &self,
+            storage: &dyn SyncReadableStorageTraits,
+            ranges: impl Iterator<Item = Range<u64>>,
+            slot: Option<&PreparedSlot>,
+            wait: bool,
+            options: &CodecOptions,
+        ) -> Result<Result<(Vec<Piece>, Expect), Read>, CodecIoError> {
+            let (codec, shape) = (self.codec, self.shape);
+            let inner = &codec.subchunk_shape;
+            if shape.is_empty()
+                || inner.len() != shape.len()
+                || std::iter::zip(shape, inner).any(|(s, i)| s.get() % i.get() != 0)
+                || !codec.inner_codecs.is_decode_passthrough(inner)?
+            {
+                return Ok(Err(Read::Other));
+            }
+            let shape: Vec<u64> = shape.iter().map(|extent| extent.get()).collect();
+            let inner: Vec<u64> = inner.iter().map(|extent| extent.get()).collect();
+            let per_shard: Vec<u64> = std::iter::zip(&shape, &inner).map(|(s, i)| s / i).collect();
+            let per_shard_nz: Vec<NonZeroU64> = per_shard
+                .iter()
+                .map(|&n| NonZeroU64::new(n).expect("non-zero"))
+                .collect();
+            let index_size = index_encoded_size(codec, &per_shard_nz)?;
+            let inner_bytes = inner.iter().product::<u64>() * self.element_size;
+            let location = codec.index_location;
+
+            let kept = slot.and_then(PreparedSlot::get);
+            let (entries, size) = match kept.as_deref().and_then(prepared_shard_index) {
+                Some(PreparedShardIndex::Missing) => (None, None),
+                Some(PreparedShardIndex::Index(entries)) => (Some(entries.to_vec()), None),
+                None => match self.read_index(storage, index_size, &per_shard_nz, wait, options)? {
+                    Ok((entries, size)) => {
+                        if let Some(slot) = slot {
+                            slot.fill(&prepared_shard(codec, self.shape, Some(entries.clone()))?);
+                        }
+                        (Some(entries), Some(size))
+                    }
+                    Err(read) => return Ok(Err(read)),
+                },
+            };
+            if let Some(entries) = &entries {
+                // Each stored subchunk holds its elements, after the index of a shard that starts
+                // with its index, and (if the size of the shard is known) before the end of the
+                // data of the shard
+                let data = size.map_or(0..u64::MAX, |size| data_region(index_size, location, size));
+                let first = match location {
+                    ShardingIndexLocation::Start => index_size,
+                    ShardingIndexLocation::End => 0,
+                };
+                let valid = |&[offset, len]: &[u64; 2]| {
+                    (offset, len) == (u64::MAX, u64::MAX)
+                        || (len == inner_bytes
+                            && offset >= first.max(data.start)
+                            && offset.checked_add(len).is_some_and(|end| end <= data.end))
+                };
+                if !entries.as_chunks::<2>().0.iter().all(valid) {
+                    return Ok(Err(Read::Other));
+                }
+            }
+            let element_size = self.element_size;
+            let dims = shape.len();
+            let mut coords = vec![0u64; dims];
+            let mut pieces = Vec::new();
+            let mut target = 0u64;
+            for range in ranges {
+                let mut at = range.start;
+                while at < range.end {
+                    let mut element = at / element_size;
+                    for dim in (0..dims).rev() {
+                        coords[dim] = element % shape[dim];
+                        element /= shape[dim];
+                    }
+                    let (mut subchunk, mut within) = (0u64, 0u64);
+                    for dim in 0..dims {
+                        subchunk = subchunk * per_shard[dim] + coords[dim] / inner[dim];
+                        within = within * inner[dim] + coords[dim] % inner[dim];
+                    }
+                    // To the end of the row of the subchunk
+                    let last = dims - 1;
+                    let row = inner[last] - coords[last] % inner[last];
+                    let len = (row * element_size).min(range.end - at);
+                    let stored = entries.as_ref().and_then(|entries| {
+                        let index = usize::try_from(subchunk).expect("an index of the index");
+                        let (offset, size) = (entries[2 * index], entries[2 * index + 1]);
+                        ((offset, size) != (u64::MAX, u64::MAX))
+                            .then(|| offset + within * element_size)
+                    });
+                    pieces.push(Piece {
+                        stored,
+                        target,
+                        len,
+                    });
+                    target += len;
+                    at += len;
+                }
+            }
+            let expect = Expect::Shard {
+                index_size,
+                location,
+                size,
+            };
+            Ok(Ok((pieces, expect)))
+        }
+
+        /// Read and decode the index of the shard, and its size.
+        #[allow(clippy::wildcard_enum_match_arm)]
+        fn read_index(
+            &self,
+            storage: &dyn SyncReadableStorageTraits,
+            index_size: u64,
+            per_shard: &[NonZeroU64],
+            wait: bool,
+            options: &CodecOptions,
+        ) -> Result<Result<(Vec<u64>, u64), Read>, CodecIoError> {
+            let range = match self.codec.index_location {
+                ShardingIndexLocation::Start => ByteRange::FromStart(0, Some(index_size)),
+                ShardingIndexLocation::End => ByteRange::Suffix(index_size),
+            };
+            let ranges = || Box::new([range].into_iter());
+            let read = if wait {
+                storage.get_partial_many_with_meta(
+                    self.key,
+                    ranges(),
+                    &PartialReadOptions::default(),
+                )?
+            } else {
+                match storage.try_get_partial_many(
+                    self.key,
+                    ranges(),
+                    &PartialReadOptions::default(),
+                )? {
+                    TryRead::Ready(read) => read,
+                    TryRead::Unsupported => return Ok(Err(Read::Unsupported)),
+                    _ => return Ok(Err(Read::WouldBlock)),
+                }
+            };
+            let Some((
+                mut index,
+                PartialReadMeta {
+                    total_size: Some(size),
+                    ..
+                },
+            )) = read
+            else {
+                return Ok(Err(Read::Other));
+            };
+            let index = index
+                .next()
+                .ok_or_else(|| StorageError::Other("a read of one range read none".into()))??;
+            let entries = decode_index_of(self.codec, &index, per_shard, options)?;
+            Ok(Ok((entries, size)))
+        }
+    }
+
+    /// `pieces` merged where next to each other where they are stored too, then split at the
+    /// contiguous regions (of `region` bytes) of the target.
+    fn tile(pieces: Vec<Piece>, region: u64) -> Vec<Piece> {
+        let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            if let Some(last) = merged.last_mut()
+                && last.target + last.len == piece.target
+                && match (last.stored, piece.stored) {
+                    (Some(last_stored), Some(stored)) => last_stored + last.len == stored,
+                    (None, None) => true,
+                    _ => false,
+                }
+            {
+                last.len += piece.len;
+            } else {
+                merged.push(piece);
+            }
+        }
+        let mut split = Vec::with_capacity(merged.len());
+        for mut piece in merged {
+            while piece.len > 0 {
+                let len = piece.len.min(region - piece.target % region);
+                split.push(Piece { len, ..piece });
+                piece.target += len;
+                piece.len -= len;
+                piece.stored = piece.stored.map(|stored| stored + len);
+            }
+        }
+        split
+    }
+
+    /// Read `pieces` of `key` into `view`, filling those not stored with `fill_value`, with waiting
+    /// if `wait`, the pieces stored at most `max_gap` bytes apart in one read.
+    #[allow(clippy::too_many_arguments)]
+    fn read_pieces(
         storage: &dyn SyncReadableStorageTraits,
         key: &StoreKey,
-        shape: &[NonZeroU64],
         view: &mut ArrayBytesFixedDisjointView<'_>,
+        pieces: Vec<Piece>,
+        expect: Expect,
+        fill_value: &[u8],
         wait: bool,
-        options: &CodecOptions,
+        max_gap: u64,
     ) -> Result<Read, CodecIoError> {
-        let element_size = view.data_type_size() as u64;
-        let inner = &codec.subchunk_shape;
-        if inner.len() != shape.len()
-            || std::iter::zip(shape, inner).any(|(s, i)| s.get() % i.get() != 0)
-            || !codec.inner_codecs.is_decode_passthrough(inner)?
-        {
+        let element_size = view.data_type_size();
+        let region = view.contiguous_bytes_len() as u64;
+        if region == 0 {
             return Ok(Read::Other);
         }
-        let per_shard: Vec<NonZeroU64> = std::iter::zip(shape, inner)
-            .map(|(s, i)| NonZeroU64::new(s.get() / i.get()).expect("non-zero"))
-            .collect();
-        let index_size = index_encoded_size(codec, &per_shard)?;
-        let range = match codec.index_location {
-            ShardingIndexLocation::Start => ByteRange::FromStart(0, Some(index_size)),
-            ShardingIndexLocation::End => ByteRange::Suffix(index_size),
-        };
-        let ranges = || Box::new([range].into_iter());
-        let read = if wait {
-            storage.get_partial_many_with_meta(key, ranges(), &PartialReadOptions::default())?
-        } else {
-            match storage.try_get_partial_many(key, ranges(), &PartialReadOptions::default())? {
-                TryRead::Ready(read) => read,
-                TryRead::Unsupported => return Ok(Read::Unsupported),
-                _ => return Ok(Read::WouldBlock),
-            }
-        };
-        let Some((
-            mut index,
-            PartialReadMeta {
-                total_size: Some(total_size),
-                ..
-            },
-        )) = read
-        else {
+        let split = tile(pieces, region);
+        let (buffers, bytes) = split
+            .iter()
+            .filter(|piece| piece.stored.is_some())
+            .fold((0, 0), |(buffers, bytes), piece| {
+                (buffers + 1, bytes + piece.len)
+            });
+        if buffers > 1 && bytes < buffers * MIN_BUFFER_LEN {
             return Ok(Read::Other);
-        };
-        let index = index
-            .next()
-            .ok_or_else(|| StorageError::Other("a read of one range read none".into()))??;
-        let entries = decode_index_of(codec, &index, &per_shard, options)?;
-        // The stored subchunks lie between the index and the end of the shard
-        let data = match codec.index_location {
-            ShardingIndexLocation::Start => index_size..total_size,
-            ShardingIndexLocation::End => 0..total_size.saturating_sub(index_size),
-        };
-        // The elements of a whole chunk are in C order, whatever the shape of the view
-        let shape_u64: Vec<u64> = shape.iter().map(|extent| extent.get()).collect();
-        let Some(view) = view.reshaped(&shape_u64) else {
-            return Ok(Read::Other);
-        };
-        let inner_u64: Vec<u64> = inner.iter().map(|extent| extent.get()).collect();
-        let inner_bytes = inner_u64.iter().product::<u64>() * element_size;
-        let fill_value = codec.fill_value.as_ne_bytes();
-        let mut stored = Vec::new();
-        for (index, &[offset, size]) in entries.as_chunks::<2>().0.iter().enumerate() {
-            let mut start = vec![0; inner_u64.len()];
-            let mut rest = index as u64;
-            for dim in (0..inner_u64.len()).rev() {
-                start[dim] = rest % per_shard[dim].get() * inner_u64[dim];
-                rest /= per_shard[dim].get();
+        }
+        // The pieces tile the regions of the target in order
+        let tiling = || CodecError::Other("the selection does not match its target".into());
+        // SAFETY: each region is filled with the fill value or through `ReadIntoBuffers`, and the
+        // selection is read only if all of them are
+        let mut regions = unsafe { view.regions_mut() }.into_iter();
+        let mut rest: &mut [MaybeUninit<u8>] = &mut [];
+        let mut reads = Vec::with_capacity(usize::try_from(buffers).unwrap_or_default());
+        for piece in &split {
+            if rest.is_empty() {
+                rest = regions.next().ok_or_else(tiling)?;
             }
-            let subset = ArraySubset::new_with_start_shape(start, &inner_u64)
-                .map_err(|err| CodecError::Other(err.to_string()))?;
-            // SAFETY: the subchunks of a shard are disjoint
-            let mut subview = unsafe { view.subdivide(subset) }
-                .map_err(|err| CodecError::Other(err.to_string()))?;
-            if (offset, size) == (u64::MAX, u64::MAX) {
-                subview.fill(fill_value).map_err(CodecError::from)?;
-            } else if size == inner_bytes
-                && offset >= data.start
-                && offset.checked_add(size).is_some_and(|end| end <= data.end)
-                && long_regions(&subview)
-            {
-                stored.push((offset, subview));
-            } else {
-                return Ok(Read::Other);
+            let len = usize::try_from(piece.len).map_err(|_| tiling())?;
+            if len > rest.len() {
+                return Err(tiling().into());
+            }
+            let (buffer, tail) = std::mem::take(&mut rest).split_at_mut(len);
+            rest = tail;
+            match piece.stored {
+                Some(stored) => reads.push((stored, buffer)),
+                None => {
+                    for element in buffer.chunks_exact_mut(element_size) {
+                        for (byte, &fill) in element.iter_mut().zip(fill_value) {
+                            byte.write(fill);
+                        }
+                    }
+                }
             }
         }
-        stored.sort_by_key(|(offset, _)| *offset);
-        // Read the subchunks stored back to back in one vectored read each
-        let mut first = 0;
-        while first < stored.len() {
-            let start = stored[first].0;
-            let mut end = start + inner_bytes;
-            let mut last = first + 1;
-            while last < stored.len() && stored[last].0 == end {
-                end += inner_bytes;
-                last += 1;
+        if !rest.is_empty() || regions.next().is_some() {
+            return Err(tiling().into());
+        }
+        // Read the pieces in the order they are stored, those at most `max_gap` apart at once
+        reads.sort_by_key(|(stored, _)| *stored);
+        let mut reads = reads.into_iter().peekable();
+        while let Some((start, first)) = reads.next() {
+            let mut end = start + first.len() as u64;
+            let (mut buffers, mut gaps) = (vec![first], vec![0]);
+            while let Some(&(next, _)) = reads.peek() {
+                if next < end {
+                    // A selection of some elements more than once
+                    return Ok(Read::Other);
+                }
+                if next - end > max_gap {
+                    break;
+                }
+                let (next, buffer) = reads.next().expect("peeked");
+                gaps.push(usize::try_from(next - end).expect("at most the gap"));
+                end = next + buffer.len() as u64;
+                buffers.push(buffer);
             }
-            let mut regions: Vec<&mut [MaybeUninit<u8>]> = stored[first..last]
-                .iter_mut()
-                // SAFETY: the regions are only filled through `ReadIntoBuffers`, and the shard is
-                // read only if all of them are
-                .flat_map(|(_, subview)| unsafe { subview.regions_mut() })
-                .collect();
-            match io(storage, key, start, &mut regions, wait)? {
-                // The same shard: of the same size
-                Ok(meta) if meta.total_size == Some(total_size) => {}
+            match io(storage, key, start, &mut buffers, &gaps, wait)? {
+                Ok(meta) if expect.holds(meta.total_size, start..end) => {}
                 Ok(_) => return Ok(Read::Other),
                 Err(read) => return Ok(read),
             }
-            first = last;
         }
         Ok(Read::Done)
     }
 
-    /// Read `key` at `offset` into all of `regions`, with waiting if `wait`: the metadata of the
-    /// read, or why it did not fill them.
+    /// Read `key` from `offset` into all of `buffers`, skipping `gaps[i]` bytes before buffer
+    /// `i`, with waiting if `wait`: the metadata of the read, or why it did not fill them.
     #[allow(clippy::wildcard_enum_match_arm)]
     fn io(
         storage: &dyn SyncReadableStorageTraits,
         key: &StoreKey,
         offset: u64,
-        regions: &mut [&mut [MaybeUninit<u8>]],
+        buffers: &mut [&mut [MaybeUninit<u8>]],
+        gaps: &[usize],
         wait: bool,
     ) -> Result<Result<PartialReadMeta, Read>, StorageError> {
-        let mut buffers = ReadIntoBuffers::new(regions);
+        let mut buffers = ReadIntoBuffers::with_gaps(buffers, gaps);
         let read = if wait {
             storage.read_into(key, offset, &mut buffers)?
         } else {
@@ -939,7 +1226,7 @@ mod raw {
         match read {
             Some(meta) if buffers.is_full() => Ok(Ok(meta)),
             Some(_) => Err(StorageError::Other(format!(
-                "a read into buffers filled {} of their {} bytes",
+                "a read into buffers read {} of its {} bytes",
                 buffers.filled(),
                 buffers.len()
             ))),
@@ -1083,7 +1370,7 @@ mod two_step {
         storage: &Arc<ReaderStorage>,
         resources: &Resources,
     ) -> Result<(), ChunkReadError> {
-        if super::read_raw(reader, cached, chunk)? {
+        if super::read_raw(reader, cached, chunk, resources)? {
             return Ok(());
         }
         let tried = try_chunk(reader, cached, chunk, resources)
@@ -2208,6 +2495,67 @@ mod tests {
         }
     }
 
+    /// The value of the array [`write_raw_array`] writes at `row`, `col`: rows 8..16 are not
+    /// written (missing chunks) and rows 16..18 hold the fill value 7 (missing subchunks of a shard).
+    #[cfg(feature = "async")]
+    fn raw_value(row: u64, col: u64) -> u16 {
+        if (8..18).contains(&row) {
+            7
+        } else {
+            u16::try_from(100 + row * 256 + col).unwrap()
+        }
+    }
+
+    /// Write an array of 32 by 256 `uint16` in chunks of 8 by 128 to `store`: shards of subchunks
+    /// of 2 by 128 with their index at `index_location` if given, its bytes swapped if `swap`.
+    #[cfg(feature = "async")]
+    fn write_raw_array(
+        store: &Arc<zarrs_filesystem::FilesystemStore>,
+        index_location: Option<
+            crate::array::codec::array_to_bytes::sharding::ShardingIndexLocation,
+        >,
+        swap: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::array::UnboundArrayToBytesCodecTraits;
+        use crate::array::codec::BytesCodec;
+        use crate::array::codec::array_to_bytes::bytes::Endianness;
+        use crate::array::codec::array_to_bytes::sharding::ShardingCodecBuilder;
+
+        let swapped = if cfg!(target_endian = "little") {
+            Endianness::Big
+        } else {
+            Endianness::Little
+        };
+        let bytes: Arc<dyn UnboundArrayToBytesCodecTraits> =
+            Arc::new(BytesCodec::new(Some(if swap {
+                swapped
+            } else {
+                Endianness::native()
+            })));
+        let mut builder = ArrayBuilder::new(vec![32, 256], vec![8, 128], data_type::uint16(), 7u16);
+        if let Some(index_location) = index_location {
+            let subchunk_shape = [2, 128].map(|n| NonZeroU64::new(n).unwrap()).to_vec();
+            builder.array_to_bytes_codec(Arc::new(
+                ShardingCodecBuilder::new(subchunk_shape, &data_type::uint16())
+                    .index_location(index_location)
+                    .array_to_bytes_codec(bytes)
+                    .build(),
+            ));
+        } else {
+            builder.array_to_bytes_codec(bytes);
+        }
+        let array = builder.build(store.clone(), "/array")?;
+        array.store_metadata()?;
+        for rows in [0..8, 16..32] {
+            let data: Vec<u16> = rows
+                .clone()
+                .flat_map(|row| (0..256).map(move |col| raw_value(row, col)))
+                .collect();
+            array.store_array_subset(&[rows, 0..256], &data, &Resources::default())?;
+        }
+        Ok(())
+    }
+
     /// A whole chunk whose stored bytes are its elements, alone or as the subchunks of a shard
     /// with its index at either end, is read straight into a strided target, filling missing
     /// chunks and subchunks, on readers and on decoders (where the store reads into buffers); a
@@ -2216,18 +2564,8 @@ mod tests {
     #[test]
     fn retrieve_chunks_into_reads_raw_chunks_into_targets() -> Result<(), Box<dyn std::error::Error>>
     {
-        use crate::array::UnboundArrayToBytesCodecTraits;
-        use crate::array::codec::BytesCodec;
-        use crate::array::codec::array_to_bytes::bytes::Endianness;
-        use crate::array::codec::array_to_bytes::sharding::{
-            ShardingCodecBuilder, ShardingIndexLocation,
-        };
+        use crate::array::codec::array_to_bytes::sharding::ShardingIndexLocation;
 
-        let swapped = if cfg!(target_endian = "little") {
-            Endianness::Big
-        } else {
-            Endianness::Little
-        };
         let index_locations = [
             None,
             Some(ShardingIndexLocation::End),
@@ -2238,43 +2576,7 @@ mod tests {
         {
             let dir = tempfile::tempdir()?;
             let store = Arc::new(zarrs_filesystem::FilesystemStore::new(dir.path())?);
-            let bytes: Arc<dyn UnboundArrayToBytesCodecTraits> =
-                Arc::new(BytesCodec::new(Some(if swap {
-                    swapped
-                } else {
-                    Endianness::native()
-                })));
-            let mut builder =
-                ArrayBuilder::new(vec![32, 256], vec![8, 128], data_type::uint16(), 7u16);
-            if let Some(index_location) = index_location {
-                let subchunk_shape = [2, 128].map(|n| NonZeroU64::new(n).unwrap()).to_vec();
-                builder.array_to_bytes_codec(Arc::new(
-                    ShardingCodecBuilder::new(subchunk_shape, &data_type::uint16())
-                        .index_location(index_location)
-                        .array_to_bytes_codec(bytes)
-                        .build(),
-                ));
-            } else {
-                builder.array_to_bytes_codec(bytes);
-            }
-            let written = builder.build(store.clone(), "/array")?;
-            written.store_metadata()?;
-            // Rows 8..16 are not written (missing chunks) and rows 16..18 hold the fill value
-            // (missing subchunks of a shard)
-            let value = |row: u64, col: u64| -> u16 {
-                if (8..18).contains(&row) {
-                    7
-                } else {
-                    u16::try_from(100 + row * 256 + col).unwrap()
-                }
-            };
-            for rows in [0..8, 16..32] {
-                let data: Vec<u16> = rows
-                    .clone()
-                    .flat_map(|row| (0..256).map(move |col| value(row, col)))
-                    .collect();
-                written.store_array_subset(&[rows, 0..256], &data, &Resources::default())?;
-            }
+            write_raw_array(&store, index_location, swap)?;
             let counting = Arc::new(CountingReadsInto(store, AtomicUsize::new(0)));
             let array = crate::array::Array::open(counting.clone(), "/array")?;
             let read: Vec<u16> = array.retrieve_array_subset(
@@ -2282,7 +2584,7 @@ mod tests {
                 &Resources::default().with_compute_target(threads),
             )?;
             let expected: Vec<u16> = (0..32)
-                .flat_map(|row| (0..256).map(move |col| value(row, col)))
+                .flat_map(|row| (0..256).map(move |col| raw_value(row, col)))
                 .collect();
             assert_eq!(read, expected, "{index_location:?} swapped {swap}");
             let reads_into = counting.1.load(Ordering::Relaxed);
@@ -2292,6 +2594,114 @@ mod tests {
                 reads_into_buffers,
                 "{reads_into} reads into buffers"
             );
+        }
+        Ok(())
+    }
+
+    /// Selections of rows of chunks whose stored bytes are their elements, in any order, alone or
+    /// in shards with their index at either end, are read straight into their targets (keeping
+    /// the index of each shard in its slot), and selections of narrow columns or of rows more than
+    /// once as any other, on readers and on decoders.
+    #[cfg(feature = "async")]
+    #[test]
+    fn retrieve_chunks_into_reads_raw_selections_into_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::array::codec::array_to_bytes::sharding::ShardingIndexLocation;
+
+        let index_locations = [
+            None,
+            Some(ShardingIndexLocation::End),
+            Some(ShardingIndexLocation::Start),
+        ];
+        // Boxes of rows and columns of a chunk of 8 by 128, and whether they are read into buffers
+        let selections: [(&[(u64, u64)], std::ops::Range<u64>, bool); 4] = [
+            (&[(0, 1), (3, 4), (6, 7)], 0..128, true),
+            (&[(5, 6), (1, 3), (7, 8)], 0..128, true),
+            (&[(0, 8)], 0..2, false),
+            (&[(3, 4), (3, 4), (6, 7)], 0..128, false),
+        ];
+        for (index_location, selection, threads) in
+            itertools::iproduct!(index_locations, 0..selections.len(), [1, 64])
+        {
+            let (rows, cols, into_buffers) = &selections[selection];
+            let dir = tempfile::tempdir()?;
+            let store = Arc::new(zarrs_filesystem::FilesystemStore::new(dir.path())?);
+            write_raw_array(&store, index_location, false)?;
+            let counting = Arc::new(CountingReadsInto(store, AtomicUsize::new(0)));
+            let array = crate::array::Array::open(counting.clone(), "/array")?;
+            let boxes: Vec<ArraySubset> = rows
+                .iter()
+                .map(|&(start, end)| ArraySubset::new_with_ranges(&[start..end, cols.clone()]))
+                .collect();
+            let per_chunk: u64 = boxes.iter().map(|subset| subset.num_elements()).sum();
+            let chunks: Vec<[u64; 2]> = itertools::iproduct!(0..4u64, 0..2u64)
+                .map(|(row, col)| [row, col])
+                .collect();
+            let slots: Vec<PreparedSlot> = chunks.iter().map(|_| PreparedSlot::new()).collect();
+            for _ in 0..2 {
+                let mut output = vec![0u8; usize::try_from(per_chunk).unwrap() * chunks.len() * 2];
+                let cells = UnsafeCellSlice::new(&mut output);
+                let total = per_chunk * chunks.len() as u64;
+                let mut reads = Vec::new();
+                for (index, (chunk, slot)) in std::iter::zip(&chunks, &slots).enumerate() {
+                    let start = index as u64 * per_chunk;
+                    // SAFETY: the output segments of the chunks are disjoint
+                    let view = unsafe {
+                        ArrayBytesFixedDisjointView::new(
+                            cells,
+                            2,
+                            &[total],
+                            ArraySubset::new_with_ranges(&[start..start + per_chunk]),
+                        )?
+                    };
+                    reads.push(ChunkRead {
+                        key: array.chunk_key(chunk)?,
+                        shape: array.chunk_shape(chunk)?,
+                        indexer: PlanIndexer::Borrowed(&boxes),
+                        target: ArrayBytesTarget::from(view),
+                        prepared: Some(slot),
+                    });
+                }
+                retrieve_chunks_into(
+                    &array.codecs_bound(),
+                    &(counting.clone() as Arc<dyn SyncReadableStorageTraits>),
+                    reads,
+                    &CodecOptions::default(),
+                    &Resources::default().with_compute_target(threads),
+                )?;
+                let read: Vec<u16> = output
+                    .chunks_exact(2)
+                    .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+                    .collect();
+                let expected: Vec<u16> = chunks
+                    .iter()
+                    .flat_map(|&[chunk_row, chunk_col]| {
+                        boxes.iter().flat_map(move |subset| {
+                            let (rows, cols) =
+                                (subset.to_ranges()[0].clone(), subset.to_ranges()[1].clone());
+                            rows.flat_map(move |row| {
+                                cols.clone().map(move |col| {
+                                    raw_value(chunk_row * 8 + row, chunk_col * 128 + col)
+                                })
+                            })
+                        })
+                    })
+                    .collect();
+                assert_eq!(read, expected, "{index_location:?} selection {selection}");
+            }
+            if cfg!(target_os = "linux") {
+                let reads_into = counting.1.load(Ordering::Relaxed);
+                assert_eq!(
+                    reads_into > 0,
+                    *into_buffers,
+                    "{index_location:?} selection {selection}: {reads_into} reads into buffers"
+                );
+                if *into_buffers && index_location.is_some() {
+                    // The shards that are stored (not those of rows 8..16) keep their index
+                    let kept = slots.iter().filter(|slot| slot.is_filled()).count();
+                    assert_eq!(kept, 6, "{index_location:?} selection {selection}");
+                }
+            }
         }
         Ok(())
     }

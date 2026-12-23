@@ -230,6 +230,50 @@ pub(crate) fn decode_index_of(
     )
 }
 
+/// The decoded index of a shard kept by a prepared decoder of it.
+pub(crate) enum PreparedShardIndex<'p> {
+    /// The shard is missing.
+    Missing,
+    /// The offset and size of each subchunk in C order, `u64::MAX` for both if missing.
+    Index(&'p [u64]),
+}
+
+/// The decoded index of a shard that `prepared` keeps, if it is a prepared decoder of a shard.
+pub(crate) fn prepared_shard_index(
+    prepared: &dyn zarrs_codec::plan::PreparedDecoder,
+) -> Option<PreparedShardIndex<'_>> {
+    let decoder = prepared
+        .as_any()?
+        .downcast_ref::<sharding_planner::ShardDecoder>()?;
+    Some(match decoder.shard_index.as_deref() {
+        Some(index) => PreparedShardIndex::Index(index),
+        None => PreparedShardIndex::Missing,
+    })
+}
+
+/// A prepared decoder of a shard of `shape` encoded with `codec` whose decoded index is `index`
+/// (`None` for a missing shard), as one prepared from the shard.
+pub(crate) fn prepared_shard(
+    codec: &ShardingCodecBound,
+    shape: &[NonZeroU64],
+    index: Option<Vec<u64>>,
+) -> Result<Arc<dyn zarrs_codec::plan::PreparedDecoder>, CodecError> {
+    let chunks_per_shard: Vec<NonZeroU64> = std::iter::zip(shape, &codec.subchunk_shape)
+        .map(|(shard, subchunk)| {
+            NonZeroU64::new(shard.get() / subchunk.get())
+                .ok_or_else(|| CodecError::Other("a subchunk larger than its shard".into()))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Arc::new(sharding_planner::ShardDecoder {
+        codec: Arc::new(codec.clone()),
+        source: zarrs_codec::plan::ByteSource::external(),
+        shape: shape.into(),
+        subchunk_grid: subchunk_grid(shape, &codec.subchunk_shape)?,
+        index_encoded_size: index_encoded_size(codec, &chunks_per_shard)?,
+        shard_index: index,
+    }))
+}
+
 /// Decode and validate a shard index.
 ///
 /// Returns an error if a subchunk span overflows or overlaps the shard index at the start of the shard.

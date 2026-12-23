@@ -713,6 +713,10 @@ pub(super) struct ShardDecoder {
 }
 
 impl PreparedDecoder for ShardDecoder {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn plan_decode<'a>(
         self: Arc<Self>,
         request: DecodeRequest<'a>,

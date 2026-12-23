@@ -22,6 +22,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use zarrs_storage::read_into::Unfilled;
 use zarrs_storage::ReadIntoBuffers;
 
 /// `RWF_NOWAIT` of `linux/fs.h`, which the `libc` crate does not define for Linux.
@@ -251,8 +252,9 @@ impl PageCacheReads {
         let start = buffers.filled();
         let at = |buffers: &ReadIntoBuffers<'_, '_>| offset + (buffers.filled() - start) as u64;
         if self.0.load(Ordering::Relaxed) == NOWAIT {
+            let mut scratch = Vec::new();
             while !buffers.is_full() {
-                let iovecs = iovecs(buffers);
+                let iovecs = iovecs(buffers, &mut scratch);
                 let length: usize = iovecs.iter().map(|iov| iov.iov_len).sum();
                 match preadv2_nowait(fd, &iovecs, at(buffers)) {
                     Nowait::Read(read) => {
@@ -290,16 +292,34 @@ impl PageCacheReads {
 /// The most buffers of one vectored read (`IOV_MAX` on Linux).
 const MAX_IOVECS: usize = 1024;
 
-/// The `iovec`s of the first (at most [`MAX_IOVECS`]) unfilled buffers of `buffers`.
-fn iovecs(buffers: &mut ReadIntoBuffers<'_, '_>) -> Vec<libc::iovec> {
+/// The `iovec`s of the first (at most [`MAX_IOVECS`]) unread parts of `buffers`, the bytes to skip
+/// read into `scratch`, which is only ever written (by the kernel), never read.
+fn iovecs(buffers: &mut ReadIntoBuffers<'_, '_>, scratch: &mut Vec<u8>) -> Vec<libc::iovec> {
     // SAFETY: the reads into these buffers write only initialised bytes
-    unsafe { buffers.unfilled_mut() }
-        .filter(|buffer| !buffer.is_empty())
-        .take(MAX_IOVECS)
-        .map(|buffer| libc::iovec {
-            iov_base: buffer.as_mut_ptr().cast(),
-            iov_len: buffer.len(),
+    let parts: Vec<Unfilled<'_>> = unsafe { buffers.unfilled_mut() }.take(MAX_IOVECS).collect();
+    let skip = parts
+        .iter()
+        .map(|part| match part {
+            Unfilled::Skip(n) => *n,
+            Unfilled::Fill(_) => 0,
         })
+        .max()
+        .unwrap_or(0);
+    scratch.reserve(skip);
+    let scratch = scratch.as_mut_ptr();
+    parts
+        .into_iter()
+        .map(|part| match part {
+            Unfilled::Skip(n) => libc::iovec {
+                iov_base: scratch.cast(),
+                iov_len: n,
+            },
+            Unfilled::Fill(buffer) => libc::iovec {
+                iov_base: buffer.as_mut_ptr().cast(),
+                iov_len: buffer.len(),
+            },
+        })
+        .filter(|iov| iov.iov_len > 0)
         .collect()
 }
 
@@ -312,8 +332,9 @@ pub(crate) fn read_vectored(
     offset: u64,
 ) -> std::io::Result<()> {
     let mut at = offset;
+    let mut scratch = Vec::new();
     while !buffers.is_full() {
-        let iovecs = iovecs(buffers);
+        let iovecs = iovecs(buffers, &mut scratch);
         let pos = libc::off64_t::try_from(at)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
         let count = libc::c_int::try_from(iovecs.len()).expect("at most IOV_MAX");
