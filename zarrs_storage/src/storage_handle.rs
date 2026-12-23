@@ -59,6 +59,24 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         self.0.try_get_partial_many(key, byte_ranges, options)
     }
 
+    fn read_into(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
+    ) -> Result<Option<()>, StorageError> {
+        self.0.read_into(key, offset, buffers)
+    }
+
+    fn try_read_into(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
+    ) -> Result<TryRead<Option<()>>, StorageError> {
+        self.0.try_read_into(key, offset, buffers)
+    }
+
     fn get_partial(
         &self,
         key: &StoreKey,
