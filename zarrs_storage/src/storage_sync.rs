@@ -91,11 +91,12 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
     /// `offset` into the unfilled part of `buffers`, in order, and return the metadata of the read.
     ///
     /// Returns [`None`] if the key is not found. The reader may assume initialised only the bytes
-    /// the read [`filled`](ReadIntoBuffers::filled): on an error, or if the value ends first, some
-    /// may not be.
+    /// of the buffers the read [`filled`](ReadIntoBuffers::filled): on an error, or if the value
+    /// ends first, some may not be.
     ///
-    /// The default implementation reads the range with
-    /// [`get_partial_many_with_meta`](Self::get_partial_many_with_meta) and copies it into the
+    /// The default implementation reads each run of buffers and gaps of at most
+    /// [`max_read_gap`](ReadIntoBuffers::max_read_gap) bytes as one range with
+    /// [`get_partial_many_with_meta`](Self::get_partial_many_with_meta), and copies it into the
     /// buffers. A store that reads straight into them (e.g. with vectored reads of a file) spares
     /// that copy, and says so with [`ReadHints::reads_into`].
     ///
@@ -108,16 +109,16 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         offset: u64,
         buffers: &mut ReadIntoBuffers<'_, '_>,
     ) -> Result<Option<PartialReadMeta>, StorageError> {
-        let range = ByteRange::FromStart(offset, Some(buffers.remaining() as u64));
-        let Some((mut bytes, meta)) = self.get_partial_many_with_meta(
+        let ranges = read_into_ranges(buffers, offset);
+        let Some((bytes, meta)) = self.get_partial_many_with_meta(
             key,
-            Box::new([range].into_iter()),
+            Box::new(ranges.clone().into_iter()),
             &PartialReadOptions::default(),
         )?
         else {
             return Ok(None);
         };
-        put_bytes(bytes.next(), buffers, range)?;
+        put_bytes(bytes, buffers, &ranges)?;
         Ok(Some(meta))
     }
 
@@ -127,8 +128,8 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
     /// Returns [`TryRead::WouldBlock`], with the buffers possibly partly filled, if the read would
     /// wait.
     ///
-    /// The default implementation reads the range with
-    /// [`try_get_partial_many`](Self::try_get_partial_many) and copies it into the buffers.
+    /// The default implementation reads the runs of buffers with
+    /// [`try_get_partial_many`](Self::try_get_partial_many) and copies them into the buffers.
     ///
     /// # Errors
     /// Returns a [`StorageError`] as [`read_into`](Self::read_into) does.
@@ -138,16 +139,16 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         offset: u64,
         buffers: &mut ReadIntoBuffers<'_, '_>,
     ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
-        let range = ByteRange::FromStart(offset, Some(buffers.remaining() as u64));
+        let ranges = read_into_ranges(buffers, offset);
         let read = self.try_get_partial_many(
             key,
-            Box::new([range].into_iter()),
+            Box::new(ranges.clone().into_iter()),
             &PartialReadOptions::default(),
         )?;
         Ok(match read {
             TryRead::Ready(None) => TryRead::Ready(None),
-            TryRead::Ready(Some((mut bytes, meta))) => {
-                put_bytes(bytes.next(), buffers, range)?;
+            TryRead::Ready(Some((bytes, meta))) => {
+                put_bytes(bytes, buffers, &ranges)?;
                 TryRead::Ready(Some(meta))
             }
             TryRead::Unsupported => TryRead::Unsupported,
@@ -199,21 +200,51 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
     }
 }
 
-/// Put the bytes read for `range`, the only range of a read, into `buffers`, which they must fill.
-fn put_bytes(
-    bytes: Option<Result<bytes::Bytes, StorageError>>,
-    buffers: &mut ReadIntoBuffers<'_, '_>,
-    range: ByteRange,
-) -> Result<(), StorageError> {
-    let bytes =
-        bytes.ok_or_else(|| StorageError::Other("a read of one range read none".into()))??;
-    if bytes.len() != buffers.remaining() {
-        let ByteRange::FromStart(offset, _) = range else {
-            unreachable!("a range from the start")
+/// The byte ranges of the runs of the unread `buffers` (read at `offset`): each starts after the
+/// gap before it, and ends before a gap longer than their
+/// [`max_read_gap`](ReadIntoBuffers::max_read_gap).
+fn read_into_ranges(buffers: &ReadIntoBuffers<'_, '_>, offset: u64) -> Vec<ByteRange> {
+    let max_read_gap = buffers.max_read_gap() as u64;
+    let mut ranges = Vec::new();
+    let (mut at, mut run) = (offset, None::<(u64, u64)>);
+    for (gap, len) in buffers.unread_parts() {
+        let start = at + gap;
+        run = match run {
+            Some((run_start, _)) if gap <= max_read_gap => Some((run_start, start + len)),
+            Some((run_start, run_end)) => {
+                ranges.push(ByteRange::FromStart(run_start, Some(run_end - run_start)));
+                Some((start, start + len))
+            }
+            None => Some((start, start + len)),
         };
-        return Err(InvalidByteRangeError::new(range, offset + bytes.len() as u64).into());
+        at = start + len;
     }
-    buffers.put_slice(&bytes);
+    if let Some((run_start, run_end)) = run {
+        ranges.push(ByteRange::FromStart(run_start, Some(run_end - run_start)));
+    }
+    ranges
+}
+
+/// Put the bytes read for `ranges`, the runs of `buffers`, into them, which they must fill.
+fn put_bytes(
+    mut bytes: SyncBytesIterator<'_>,
+    buffers: &mut ReadIntoBuffers<'_, '_>,
+    ranges: &[ByteRange],
+) -> Result<(), StorageError> {
+    for &range in ranges {
+        let bytes = bytes
+            .next()
+            .ok_or_else(|| StorageError::Other("a read read fewer ranges than asked".into()))??;
+        let ByteRange::FromStart(offset, Some(length)) = range else {
+            unreachable!("a range from the start of a length")
+        };
+        if bytes.len() as u64 != length {
+            return Err(InvalidByteRangeError::new(range, offset + bytes.len() as u64).into());
+        }
+        // The gap before the run, not read
+        let _ = buffers.skip_gap();
+        buffers.put_slice(&bytes);
+    }
     Ok(())
 }
 

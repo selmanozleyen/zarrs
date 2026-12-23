@@ -3,7 +3,11 @@
 use std::mem::MaybeUninit;
 
 /// Buffers that a store reads one byte range of a value into, in order, skipping the bytes of
-/// the range between them, without exposing their unwritten bytes as initialised.
+/// the range between them (the gaps), without exposing their unwritten bytes as initialised.
+///
+/// A store reads a gap of at most [`max_read_gap`](Self::max_read_gap) bytes with the buffers
+/// around it, discarding its bytes, or starts another read after it; it starts another read after
+/// a longer gap, [`skip_gap`](Self::skip_gap)ping it.
 ///
 /// Like [`std::io::BorrowedCursor`], a store reads the range into them with
 /// [`put_slice`](Self::put_slice), or with reads into [`unfilled_mut`](Self::unfilled_mut) followed
@@ -21,6 +25,7 @@ pub struct ReadIntoBuffers<'a, 'b> {
     offset: usize,
     read: usize,
     len: usize,
+    max_read_gap: usize,
 }
 
 /// A part of the unread bytes of [`ReadIntoBuffers`].
@@ -58,9 +63,37 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
             offset: 0,
             read: 0,
             len,
+            max_read_gap: usize::MAX,
         };
         buffers.skip_read();
         buffers
+    }
+
+    /// Read gaps of at most `max_read_gap` bytes with the buffers around them, and start another
+    /// read after a longer gap (by default, every gap is read).
+    #[must_use]
+    pub const fn with_max_read_gap(mut self, max_read_gap: usize) -> Self {
+        self.max_read_gap = max_read_gap;
+        self
+    }
+
+    /// The longest gap to read with the buffers around it.
+    #[must_use]
+    pub const fn max_read_gap(&self) -> usize {
+        self.max_read_gap
+    }
+
+    /// If the next unread bytes are those of a gap, mark them read and return their length.
+    ///
+    /// A store skips a gap longer than [`max_read_gap`](Self::max_read_gap) so, and reads on after
+    /// it.
+    pub fn skip_gap(&mut self) -> Option<usize> {
+        let gap = self.gap(self.index);
+        (self.index < self.buffers.len() && self.offset < gap).then(|| {
+            let n = gap - self.offset;
+            self.advance_unchecked(n);
+            n
+        })
     }
 
     /// The bytes of the range: of the buffers and the gaps between them.
@@ -91,6 +124,18 @@ impl<'a, 'b> ReadIntoBuffers<'a, 'b> {
     #[must_use]
     pub const fn is_full(&self) -> bool {
         self.read == self.len
+    }
+
+    /// The unread bytes of each gap and buffer from the one being read, in order.
+    pub(crate) fn unread_parts(&self) -> impl Iterator<Item = (u64, u64)> + use<'_, 'a, 'b> {
+        (self.index..self.buffers.len()).map(|index| {
+            let (gap, len) = (self.gap(index), self.buffers[index].len());
+            let read = if index == self.index { self.offset } else { 0 };
+            (
+                gap.saturating_sub(read) as u64,
+                (len - read.saturating_sub(gap)) as u64,
+            )
+        })
     }
 
     /// The bytes skipped before buffer `index`.
@@ -266,6 +311,61 @@ mod tests {
             .map(|byte| unsafe { byte.assume_init() })
             .collect();
         assert_eq!(bytes, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn read_into_buffers_skip_long_gaps() {
+        let mut a = [MaybeUninit::<u8>::uninit(); 2];
+        let mut b = [MaybeUninit::<u8>::uninit(); 2];
+        let mut buffers: [&mut [MaybeUninit<u8>]; 2] = [&mut a, &mut b];
+        let gaps = [0, 5];
+        let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(4);
+        assert_eq!((cursor.max_read_gap(), cursor.skip_gap()), (4, None));
+        cursor.put_slice(&[1, 2]);
+        assert_eq!(cursor.skip_gap(), Some(5));
+        assert_eq!(cursor.skip_gap(), None);
+        cursor.put_slice(&[3, 4]);
+        assert!(cursor.is_full());
+        assert_eq!(cursor.skip_gap(), None);
+    }
+
+    #[test]
+    fn read_into_by_default_reads_runs() {
+        use crate::store::MemoryStore;
+        use crate::{StoreKey, SyncReadableStorageTraits, SyncWritableStorageTraits, TryRead};
+
+        let store = MemoryStore::new();
+        let key = StoreKey::new("a").unwrap();
+        let data: Vec<u8> = (0..100).collect();
+        store.set(&key, data.clone().into()).unwrap();
+        for wait in [true, false] {
+            let (mut a, mut b, mut c) = (
+                [MaybeUninit::<u8>::uninit(); 3],
+                [MaybeUninit::<u8>::uninit(); 3],
+                [MaybeUninit::<u8>::uninit(); 3],
+            );
+            let mut buffers: [&mut [MaybeUninit<u8>]; 3] = [&mut a, &mut b, &mut c];
+            // Runs 5..13 and 53..56
+            let gaps = [5, 2, 40];
+            let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(10);
+            let meta = if wait {
+                store.read_into(&key, 0, &mut cursor).unwrap()
+            } else {
+                match store.try_read_into(&key, 0, &mut cursor).unwrap() {
+                    TryRead::Ready(meta) => meta,
+                    _ => panic!("a memory store serves reads without waiting"),
+                }
+            };
+            assert!(meta.is_some() && cursor.is_full());
+            // SAFETY: every byte is filled
+            let bytes: Vec<u8> = a
+                .iter()
+                .chain(&b)
+                .chain(&c)
+                .map(|byte| unsafe { byte.assume_init() })
+                .collect();
+            assert_eq!(bytes, [5, 6, 7, 10, 11, 12, 53, 54, 55]);
+        }
     }
 
     #[test]

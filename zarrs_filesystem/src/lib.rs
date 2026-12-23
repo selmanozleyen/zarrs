@@ -1317,6 +1317,32 @@ mod tests {
             .flat_map(|run| [run[1], run[2]])
             .collect();
         assert_eq!(bytes, expected);
+        // Two buffers 1000 bytes apart, read with a read each
+        let (mut a, mut b) = (
+            [MaybeUninit::<u8>::uninit(); 4],
+            [MaybeUninit::<u8>::uninit(); 4],
+        );
+        let mut buffers: [&mut [MaybeUninit<u8>]; 2] = [&mut a, &mut b];
+        let gaps = [3, 1000];
+        for wait in [true, false] {
+            let mut cursor = ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(100);
+            let read = if wait {
+                store.read_into(&key, 0, &mut cursor)?
+            } else {
+                match store.try_read_into(&key, 0, &mut cursor)? {
+                    TryRead::Ready(read) => read,
+                    _ => continue,
+                }
+            };
+            assert!(read.is_some() && cursor.is_full());
+        }
+        // SAFETY: every byte is filled
+        let bytes: Vec<u8> = a
+            .iter()
+            .chain(&b)
+            .map(|byte| unsafe { byte.assume_init() })
+            .collect();
+        assert_eq!(bytes, [&data[3..7], &data[1007..1011]].concat());
         assert!(read(&store, &StoreKey::new("b")?, 0, 10, true)?.is_none());
         Ok(())
     }

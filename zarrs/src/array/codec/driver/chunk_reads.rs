@@ -1116,7 +1116,8 @@ mod raw {
     }
 
     /// Read `pieces` of `key` into `view`, filling those not stored with `fill_value`, with waiting
-    /// if `wait`, the pieces stored at most `max_gap` bytes apart in one read.
+    /// if `wait`, the pieces stored at most `max_gap` bytes apart with one read (of the bytes
+    /// between them too).
     #[allow(clippy::too_many_arguments)]
     fn read_pieces(
         storage: &dyn SyncReadableStorageTraits,
@@ -1174,36 +1175,37 @@ mod raw {
         if !rest.is_empty() || regions.next().is_some() {
             return Err(tiling().into());
         }
-        // Read the pieces in the order they are stored, those at most `max_gap` apart at once
+        // Read the pieces in the order they are stored, those at most `max_gap` apart in one read
         reads.sort_by_key(|(stored, _)| *stored);
-        let mut reads = reads.into_iter().peekable();
-        while let Some((start, first)) = reads.next() {
-            let mut end = start + first.len() as u64;
-            let (mut buffers, mut gaps) = (vec![first], vec![0]);
-            while let Some(&(next, _)) = reads.peek() {
-                if next < end {
-                    // A selection of some elements more than once
-                    return Ok(Read::Other);
-                }
-                if next - end > max_gap {
-                    break;
-                }
-                let (next, buffer) = reads.next().expect("peeked");
-                gaps.push(usize::try_from(next - end).expect("at most the gap"));
-                end = next + buffer.len() as u64;
-                buffers.push(buffer);
-            }
-            match io(storage, key, start, &mut buffers, &gaps, wait)? {
-                Ok(meta) if expect.holds(meta.total_size, start..end) => {}
-                Ok(_) => return Ok(Read::Other),
-                Err(read) => return Ok(read),
-            }
+        let Some(&(start, _)) = reads.first() else {
+            return Ok(Read::Done);
+        };
+        let (mut end, mut gaps, mut buffers) = (
+            start,
+            Vec::with_capacity(reads.len()),
+            Vec::with_capacity(reads.len()),
+        );
+        for (stored, buffer) in reads {
+            let Some(gap) = stored.checked_sub(end) else {
+                // A selection of some elements more than once
+                return Ok(Read::Other);
+            };
+            gaps.push(usize::try_from(gap).map_err(|_| tiling())?);
+            end = stored + buffer.len() as u64;
+            buffers.push(buffer);
+        }
+        let max_gap = usize::try_from(max_gap).unwrap_or(usize::MAX);
+        match io(storage, key, start, &mut buffers, &gaps, max_gap, wait)? {
+            Ok(meta) if expect.holds(meta.total_size, start..end) => {}
+            Ok(_) => return Ok(Read::Other),
+            Err(read) => return Ok(read),
         }
         Ok(Read::Done)
     }
 
     /// Read `key` from `offset` into all of `buffers`, skipping `gaps[i]` bytes before buffer
-    /// `i`, with waiting if `wait`: the metadata of the read, or why it did not fill them.
+    /// `i` (reading those of at most `max_read_gap` bytes with the buffers around them), with
+    /// waiting if `wait`: the metadata of the read, or why it did not fill them.
     #[allow(clippy::wildcard_enum_match_arm)]
     fn io(
         storage: &dyn SyncReadableStorageTraits,
@@ -1211,9 +1213,10 @@ mod raw {
         offset: u64,
         buffers: &mut [&mut [MaybeUninit<u8>]],
         gaps: &[usize],
+        max_read_gap: usize,
         wait: bool,
     ) -> Result<Result<PartialReadMeta, Read>, StorageError> {
-        let mut buffers = ReadIntoBuffers::with_gaps(buffers, gaps);
+        let mut buffers = ReadIntoBuffers::with_gaps(buffers, gaps).with_max_read_gap(max_read_gap);
         let read = if wait {
             storage.read_into(key, offset, &mut buffers)?
         } else {
