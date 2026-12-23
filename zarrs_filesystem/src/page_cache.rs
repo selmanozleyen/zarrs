@@ -22,6 +22,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use zarrs_storage::ReadIntoBuffers;
 
 /// `RWF_NOWAIT` of `linux/fs.h`, which the `libc` crate does not define for Linux.
 const RWF_NOWAIT: libc::c_int = 0x8;
@@ -219,7 +220,8 @@ impl PageCacheReads {
         }
         if self.0.load(Ordering::Relaxed) == NOWAIT {
             match read_nowait(fd, buf, offset) {
-                Nowait::Read(read) => return Ok(read),
+                Nowait::Read(read) => return Ok(read == buf.len()),
+                Nowait::WouldBlock => return Ok(false),
                 Nowait::Error(err) => return Err(err),
                 Nowait::Refused => self.0.store(CACHESTAT, Ordering::Relaxed),
             }
@@ -236,45 +238,47 @@ impl PageCacheReads {
 }
 
 impl PageCacheReads {
-    /// Read the bytes of `fd` at `offset` into `buffers` in order, if they are in the page cache,
+    /// Read the remaining bytes of `buffers` from `fd` at `offset`, if they are in the page cache,
     /// as [`read_at`](Self::read_at) does, with vectored reads.
+    ///
+    /// Returns `false`, with `buffers` possibly partly filled, if the read would wait.
     pub(crate) fn read_vectored_at(
         &self,
         fd: RawFd,
-        buffers: &mut [&mut [MaybeUninit<u8>]],
+        buffers: &mut ReadIntoBuffers<'_, '_>,
         offset: u64,
     ) -> std::io::Result<bool> {
-        let length: u64 = buffers.iter().map(|buffer| buffer.len() as u64).sum();
-        if length == 0 {
-            return Ok(true);
-        }
+        let start = buffers.filled();
+        let at = |buffers: &ReadIntoBuffers<'_, '_>| offset + (buffers.filled() - start) as u64;
         if self.0.load(Ordering::Relaxed) == NOWAIT {
-            let mut at = offset;
-            let mut refused = false;
-            let mut all = true;
-            for batch in Iovecs::new(buffers) {
-                let batch_len: usize = batch.iter().map(|iov| iov.iov_len).sum();
-                match preadv2_nowait(fd, &batch, at) {
-                    Nowait::Read(true) => at += batch_len as u64,
-                    Nowait::Read(false) => {
-                        all = false;
-                        break;
+            while !buffers.is_full() {
+                let iovecs = iovecs(buffers);
+                let length: usize = iovecs.iter().map(|iov| iov.iov_len).sum();
+                match preadv2_nowait(fd, &iovecs, at(buffers)) {
+                    Nowait::Read(read) => {
+                        // SAFETY: the read wrote `read` bytes at the start of the unfilled bytes
+                        unsafe { buffers.advance(read) };
+                        if read < length {
+                            // A short read stops at a page that is not cached (or, on Linux 5.9
+                            // and 5.10, may stop early): the rest would wait
+                            return Ok(false);
+                        }
                     }
+                    Nowait::WouldBlock => return Ok(false),
                     Nowait::Error(err) => return Err(err),
                     Nowait::Refused => {
-                        refused = true;
+                        self.0.store(CACHESTAT, Ordering::Relaxed);
                         break;
                     }
                 }
             }
-            if !refused {
-                return Ok(all);
+            if buffers.is_full() {
+                return Ok(true);
             }
-            self.0.store(CACHESTAT, Ordering::Relaxed);
         }
         if self.0.load(Ordering::Relaxed) == CACHESTAT {
-            match cached_pages(fd, offset, length) {
-                Cachestat::All => return read_vectored(fd, buffers, offset).map(|()| true),
+            match cached_pages(fd, at(buffers), buffers.remaining() as u64) {
+                Cachestat::All => return read_vectored(fd, buffers, at(buffers)).map(|()| true),
                 Cachestat::NotAll => return Ok(false),
                 Cachestat::Unsupported => self.0.store(NEITHER, Ordering::Relaxed),
             }
@@ -286,89 +290,59 @@ impl PageCacheReads {
 /// The most buffers of one vectored read (`IOV_MAX` on Linux).
 const MAX_IOVECS: usize = 1024;
 
-/// The `iovec`s of `buffers`, at most [`MAX_IOVECS`] at a time.
-struct Iovecs<'b, 's> {
-    buffers: std::slice::IterMut<'b, &'s mut [MaybeUninit<u8>]>,
+/// The `iovec`s of the first (at most [`MAX_IOVECS`]) unfilled buffers of `buffers`.
+fn iovecs(buffers: &mut ReadIntoBuffers<'_, '_>) -> Vec<libc::iovec> {
+    // SAFETY: the reads into these buffers write only initialised bytes
+    unsafe { buffers.unfilled_mut() }
+        .filter(|buffer| !buffer.is_empty())
+        .take(MAX_IOVECS)
+        .map(|buffer| libc::iovec {
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: buffer.len(),
+        })
+        .collect()
 }
 
-impl<'b, 's> Iovecs<'b, 's> {
-    fn new(buffers: &'b mut [&'s mut [MaybeUninit<u8>]]) -> Self {
-        Self {
-            buffers: buffers.iter_mut(),
-        }
-    }
-}
-
-impl Iterator for Iovecs<'_, '_> {
-    type Item = Vec<libc::iovec>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let batch: Vec<libc::iovec> = self
-            .buffers
-            .by_ref()
-            .filter(|buffer| !buffer.is_empty())
-            .take(MAX_IOVECS)
-            .map(|buffer| libc::iovec {
-                iov_base: buffer.as_mut_ptr().cast(),
-                iov_len: buffer.len(),
-            })
-            .collect();
-        (!batch.is_empty()).then_some(batch)
-    }
-}
-
-/// Read the bytes of `fd` at `offset` into `buffers` in order, waiting for them.
+/// Read the remaining bytes of `buffers` from `fd` at `offset`, waiting for them.
 ///
 /// Returns an [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof) error if the file ends first.
 pub(crate) fn read_vectored(
     fd: RawFd,
-    buffers: &mut [&mut [MaybeUninit<u8>]],
+    buffers: &mut ReadIntoBuffers<'_, '_>,
     offset: u64,
 ) -> std::io::Result<()> {
     let mut at = offset;
-    for mut batch in Iovecs::new(buffers) {
-        let mut first = 0;
-        while first < batch.len() {
-            let pos = libc::off64_t::try_from(at)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            let count = libc::c_int::try_from(batch.len() - first).expect("at most IOV_MAX");
-            // SAFETY: each `iovec` is a writable buffer of `iov_len` bytes, which outlives the call
-            let read = unsafe { libc::preadv64(fd, batch[first..].as_ptr(), count, pos) };
-            let mut read = match usize::try_from(read) {
-                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                Ok(read) => read,
-                Err(_) => {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
+    while !buffers.is_full() {
+        let iovecs = iovecs(buffers);
+        let pos = libc::off64_t::try_from(at)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let count = libc::c_int::try_from(iovecs.len()).expect("at most IOV_MAX");
+        // SAFETY: each `iovec` is a writable buffer of `iov_len` bytes, which outlives the call
+        let read = unsafe { libc::preadv64(fd, iovecs.as_ptr(), count, pos) };
+        match usize::try_from(read) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                // SAFETY: the read wrote `read` bytes at the start of the unfilled bytes
+                unsafe { buffers.advance(read) };
+                at += read as u64;
+            }
+            Err(_) => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
                     return Err(err);
                 }
-            };
-            at += read as u64;
-            // Skip the buffers read whole, then the read part of the next
-            while first < batch.len() && read >= batch[first].iov_len {
-                read -= batch[first].iov_len;
-                first += 1;
-            }
-            if read > 0 {
-                let iov = &mut batch[first];
-                // SAFETY: `read` is less than `iov_len`, so the base stays in its buffer
-                iov.iov_base = unsafe { iov.iov_base.cast::<u8>().add(read) }.cast();
-                iov.iov_len -= read;
             }
         }
     }
     Ok(())
 }
 
-/// `preadv2` with `RWF_NOWAIT` of `iovecs` at `offset`: whether all of their bytes were read.
+/// `preadv2` with `RWF_NOWAIT` of `iovecs` at `offset`.
 fn preadv2_nowait(fd: RawFd, iovecs: &[libc::iovec], offset: u64) -> Nowait {
     // x32 takes the offset in one register, which the call below does not pass
     if cfg!(all(target_arch = "x86_64", target_pointer_width = "32")) {
         return Nowait::Refused;
     }
-    let length: usize = iovecs.iter().map(|iov| iov.iov_len).sum();
     #[allow(clippy::cast_possible_truncation)]
     let (low, high) = (offset as libc::c_ulong, (offset >> 32) as libc::c_ulong);
     // SAFETY: each `iovec` is a writable buffer of `iov_len` bytes, which outlives the call
@@ -384,62 +358,35 @@ fn preadv2_nowait(fd: RawFd, iovecs: &[libc::iovec], offset: u64) -> Nowait {
         )
     };
     if let Ok(read) = usize::try_from(read) {
-        return Nowait::Read(read == length);
+        return Nowait::Read(read);
     }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(libc::EAGAIN | libc::EINTR) => Nowait::Read(false),
+        // `EAGAIN`: not all cached; `EINTR`: the waiting read tries again
+        Some(libc::EAGAIN | libc::EINTR) => Nowait::WouldBlock,
+        // Kernels before 4.14 (or 4.6, without `preadv2`) and file systems without `RWF_NOWAIT`
+        // (e.g. the Lustre client)
         Some(libc::EOPNOTSUPP | libc::ENOSYS) => Nowait::Refused,
         _ => Nowait::Error(err),
     }
 }
 
 enum Nowait {
-    /// Whether all of the bytes were read.
-    Read(bool),
+    /// The bytes read, up to the first that is not cached.
+    Read(usize),
+    /// The first byte is not cached.
+    WouldBlock,
     /// The file system or kernel refuses `RWF_NOWAIT`.
     Refused,
     Error(std::io::Error),
 }
 
 fn read_nowait(fd: RawFd, buf: &mut [MaybeUninit<u8>], offset: u64) -> Nowait {
-    // x32 takes the offset in one register, which the call below does not pass
-    if cfg!(all(target_arch = "x86_64", target_pointer_width = "32")) {
-        return Nowait::Refused;
-    }
     let iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
-    // The offset in two words, as the system call takes it (the high word is unused on 64-bit)
-    #[allow(clippy::cast_possible_truncation)]
-    let (low, high) = (offset as libc::c_ulong, (offset >> 32) as libc::c_ulong);
-    // SAFETY: `iov` is one writable buffer of `iov_len` bytes, which outlives the call
-    let read = unsafe {
-        libc::syscall(
-            libc::SYS_preadv2,
-            fd,
-            &raw const iov,
-            1 as libc::c_ulong,
-            low,
-            high,
-            RWF_NOWAIT,
-        )
-    };
-    if let Ok(read) = usize::try_from(read) {
-        // A short read stops at a page that is not cached (or, on Linux 5.9 and 5.10, may stop
-        // early): the rest would wait
-        return Nowait::Read(read == buf.len());
-    }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        // `EAGAIN`: not all cached; `EINTR`: the waiting read tries again
-        Some(libc::EAGAIN | libc::EINTR) => Nowait::Read(false),
-        // Kernels before 4.14 (or 4.6, without `preadv2`) and file systems without `RWF_NOWAIT`
-        // (e.g. the Lustre client)
-        Some(libc::EOPNOTSUPP | libc::ENOSYS) => Nowait::Refused,
-        _ => Nowait::Error(err),
-    }
+    preadv2_nowait(fd, &[iov], offset)
 }
 
 enum Cachestat {

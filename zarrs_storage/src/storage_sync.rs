@@ -1,4 +1,3 @@
-use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use auto_impl::auto_impl;
@@ -9,7 +8,7 @@ use super::{
     StorageError, StoreKey, StoreKeys, StoreKeysPrefixes, StorePrefix, StorePrefixes,
     SyncBytesIterator, SyncMaybeBytesIterator, TryRead,
 };
-use crate::{CowBytes, ReadHints, SyncMultipartWriter, WriteHints, WritePayload};
+use crate::{CowBytes, ReadHints, ReadIntoBuffers, SyncMultipartWriter, WriteHints, WritePayload};
 
 /// Readable storage traits.
 #[auto_impl(Arc)]
@@ -88,14 +87,17 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         Ok(TryRead::Unsupported)
     }
 
-    /// Read the bytes of the value at `key` from `offset` into `buffers`, in order, as one
-    /// contiguous byte range of their total length.
+    /// Read the [`remaining`](ReadIntoBuffers::remaining) bytes of the value at `key` from
+    /// `offset` into the unfilled part of `buffers`, in order, and return the metadata of the read.
     ///
-    /// Returns [`None`] if the key is not found. On an error the buffers may be partly written.
+    /// Returns [`None`] if the key is not found. The reader may assume initialised only the bytes
+    /// the read [`filled`](ReadIntoBuffers::filled): on an error, or if the value ends first, some
+    /// may not be.
     ///
-    /// The default implementation reads the range with [`get_partial`](Self::get_partial) and
-    /// copies it into the buffers. A store that can read straight into the buffers (e.g. with
-    /// vectored reads of a file) spares that copy.
+    /// The default implementation reads the range with
+    /// [`get_partial_many_with_meta`](Self::get_partial_many_with_meta) and copies it into the
+    /// buffers. A store that reads straight into them (e.g. with vectored reads of a file) spares
+    /// that copy, and says so with [`ReadHints::reads_into`].
     ///
     /// # Errors
     /// Returns a [`StorageError`] if the value ends before the buffers are filled or there is an
@@ -104,20 +106,26 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         &self,
         key: &StoreKey,
         offset: u64,
-        buffers: &mut [&mut [MaybeUninit<u8>]],
-    ) -> Result<Option<()>, StorageError> {
-        let length = buffers.iter().map(|buffer| buffer.len() as u64).sum();
-        let Some(bytes) = self.get_partial(key, ByteRange::FromStart(offset, Some(length)))? else {
+        buffers: &mut ReadIntoBuffers<'_, '_>,
+    ) -> Result<Option<PartialReadMeta>, StorageError> {
+        let range = ByteRange::FromStart(offset, Some(buffers.remaining() as u64));
+        let Some((mut bytes, meta)) = self.get_partial_many_with_meta(
+            key,
+            Box::new([range].into_iter()),
+            &PartialReadOptions::default(),
+        )?
+        else {
             return Ok(None);
         };
-        copy_into(&bytes, buffers, offset).map(Some)
+        put_bytes(bytes.next(), buffers, range)?;
+        Ok(Some(meta))
     }
 
     /// Read into `buffers` as [`read_into`](Self::read_into) does, but only if that does not wait
     /// for data I/O, as [`try_get_partial_many`](Self::try_get_partial_many) does.
     ///
-    /// Returns [`TryRead::WouldBlock`], with the buffers possibly partly written, if the read
-    /// would wait.
+    /// Returns [`TryRead::WouldBlock`], with the buffers possibly partly filled, if the read would
+    /// wait.
     ///
     /// The default implementation reads the range with
     /// [`try_get_partial_many`](Self::try_get_partial_many) and copies it into the buffers.
@@ -128,10 +136,9 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         &self,
         key: &StoreKey,
         offset: u64,
-        buffers: &mut [&mut [MaybeUninit<u8>]],
-    ) -> Result<TryRead<Option<()>>, StorageError> {
-        let length = buffers.iter().map(|buffer| buffer.len() as u64).sum();
-        let range = ByteRange::FromStart(offset, Some(length));
+        buffers: &mut ReadIntoBuffers<'_, '_>,
+    ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
+        let range = ByteRange::FromStart(offset, Some(buffers.remaining() as u64));
         let read = self.try_get_partial_many(
             key,
             Box::new([range].into_iter()),
@@ -139,10 +146,9 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         )?;
         Ok(match read {
             TryRead::Ready(None) => TryRead::Ready(None),
-            TryRead::Ready(Some((mut bytes, _))) => {
-                let bytes = bytes.next().expect("one byte range")?;
-                copy_into(&bytes, buffers, offset)?;
-                TryRead::Ready(Some(()))
+            TryRead::Ready(Some((mut bytes, meta))) => {
+                put_bytes(bytes.next(), buffers, range)?;
+                TryRead::Ready(Some(meta))
             }
             TryRead::Unsupported => TryRead::Unsupported,
             _ => TryRead::WouldBlock,
@@ -193,28 +199,21 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
     }
 }
 
-/// Copy `bytes`, read at `offset`, into `buffers` in order, which they must fill exactly.
-fn copy_into(
-    bytes: &[u8],
-    buffers: &mut [&mut [MaybeUninit<u8>]],
-    offset: u64,
+/// Put the bytes read for `range`, the only range of a read, into `buffers`, which they must fill.
+fn put_bytes(
+    bytes: Option<Result<bytes::Bytes, StorageError>>,
+    buffers: &mut ReadIntoBuffers<'_, '_>,
+    range: ByteRange,
 ) -> Result<(), StorageError> {
-    let length: usize = buffers.iter().map(|buffer| buffer.len()).sum();
-    if bytes.len() != length {
-        return Err(InvalidByteRangeError::new(
-            ByteRange::FromStart(offset, Some(length as u64)),
-            offset + bytes.len() as u64,
-        )
-        .into());
+    let bytes =
+        bytes.ok_or_else(|| StorageError::Other("a read of one range read none".into()))??;
+    if bytes.len() != buffers.remaining() {
+        let ByteRange::FromStart(offset, _) = range else {
+            unreachable!("a range from the start")
+        };
+        return Err(InvalidByteRangeError::new(range, offset + bytes.len() as u64).into());
     }
-    let mut rest = bytes;
-    for buffer in buffers.iter_mut() {
-        let (head, tail) = rest.split_at(buffer.len());
-        for (dst, &src) in buffer.iter_mut().zip(head) {
-            dst.write(src);
-        }
-        rest = tail;
-    }
+    buffers.put_slice(&bytes);
     Ok(())
 }
 

@@ -1664,6 +1664,16 @@ impl ArrayToBytesCodecTraits for CodecChainBound {
         self
     }
 
+    /// A chain of only an array-to-bytes codec decodes as that codec does; any other chain is not
+    /// known to pass its bytes through.
+    fn is_decode_passthrough(&self, shape: &[NonZeroU64]) -> Result<bool, CodecError> {
+        if self.array_to_array.is_empty() && self.bytes_to_bytes.is_empty() {
+            self.array_to_bytes.is_decode_passthrough(shape)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn as_subchunking(&self) -> Option<&dyn ArrayToBytesCodecSubchunkingTraits> {
         self.array_to_bytes.as_subchunking().map(|_| self as _)
     }

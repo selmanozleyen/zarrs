@@ -12,6 +12,8 @@ use thiserror::Error;
 use walkdir::WalkDir;
 use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError};
 #[cfg(target_os = "linux")]
+use zarrs_storage::ReadIntoBuffers;
+#[cfg(target_os = "linux")]
 use zarrs_storage::TryRead;
 use zarrs_storage::{
     Bytes, CowBytes, MaybeBytes, MultipartCapabilities, MultipartPatch, OffsetBytesIterator,
@@ -767,39 +769,29 @@ impl SyncFilesystemStore {
     }
 }
 
-/// Read `byte_range` of `file` of `file_size` bytes, into a kept buffer of `buffers` if any.
-/// Check that `buffers` read at `offset` lie within a file of `file_size` bytes.
+/// Check that the remaining bytes of `buffers`, read at `offset`, lie within a file of
+/// `file_size` bytes.
 #[cfg(target_os = "linux")]
 fn check_in_file(
-    buffers: &[&mut [std::mem::MaybeUninit<u8>]],
+    buffers: &ReadIntoBuffers<'_, '_>,
     offset: u64,
     file_size: u64,
 ) -> Result<(), StorageError> {
-    let length: u64 = buffers.iter().map(|buffer| buffer.len() as u64).sum();
-    let range = ByteRange::FromStart(offset, Some(length));
+    let length = buffers.remaining() as u64;
     if offset
         .checked_add(length)
         .is_some_and(|end| end <= file_size)
     {
         Ok(())
     } else {
-        Err(InvalidByteRangeError::new(range, file_size).into())
+        Err(
+            InvalidByteRangeError::new(ByteRange::FromStart(offset, Some(length)), file_size)
+                .into(),
+        )
     }
 }
 
-/// Copy `bytes` into `buffers` in order, which they fill exactly.
-#[cfg(target_os = "linux")]
-fn copy_into(bytes: &[u8], buffers: &mut [&mut [std::mem::MaybeUninit<u8>]]) {
-    let mut rest = bytes;
-    for buffer in buffers.iter_mut() {
-        let (head, tail) = rest.split_at(buffer.len());
-        for (dst, &src) in buffer.iter_mut().zip(head) {
-            dst.write(src);
-        }
-        rest = tail;
-    }
-}
-
+/// Read `byte_range` of `file` of `file_size` bytes, into a kept buffer of `buffers` if any.
 fn read_range(
     buffers: Option<&Arc<ReadBuffers>>,
     file: &RandomAccessFile,
@@ -973,23 +965,27 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         &self,
         key: &StoreKey,
         offset: u64,
-        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
-    ) -> Result<Option<()>, StorageError> {
+        buffers: &mut ReadIntoBuffers<'_, '_>,
+    ) -> Result<Option<PartialReadMeta>, StorageError> {
         if self.inner.options.direct_io {
-            let length = buffers.iter().map(|buffer| buffer.len() as u64).sum();
-            let Some(bytes) = self.get_partial(key, ByteRange::FromStart(offset, Some(length)))?
-            else {
+            let range = ByteRange::FromStart(offset, Some(buffers.remaining() as u64));
+            let Some(bytes) = self.get_partial(key, range)? else {
                 return Ok(None);
             };
-            copy_into(&bytes, buffers);
-            return Ok(Some(()));
+            if bytes.len() != buffers.remaining() {
+                return Err(InvalidByteRangeError::new(range, offset + bytes.len() as u64).into());
+            }
+            buffers.put_slice(&bytes);
+            return Ok(Some(PartialReadMeta::default()));
         }
         let Some(handle) = self.open_or_cached(key)? else {
             return Ok(None);
         };
         check_in_file(buffers, offset, handle.size)?;
         page_cache::read_vectored(handle.fd, buffers, offset)?;
-        Ok(Some(()))
+        Ok(Some(
+            PartialReadMeta::default().with_total_size(Some(handle.size)),
+        ))
     }
 
     /// Serves reads into buffers of data in the page cache on Linux, as
@@ -999,8 +995,8 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         &self,
         key: &StoreKey,
         offset: u64,
-        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
-    ) -> Result<TryRead<Option<()>>, StorageError> {
+        buffers: &mut ReadIntoBuffers<'_, '_>,
+    ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
         if self.inner.options.direct_io
             || (self.inner.handle_cache.is_none() && !self.inner.opens.opens())
         {
@@ -1014,7 +1010,9 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         check_in_file(buffers, offset, handle.size)?;
         Ok(
             if handle.reads.read_vectored_at(handle.fd, buffers, offset)? {
-                TryRead::Ready(Some(()))
+                TryRead::Ready(Some(
+                    PartialReadMeta::default().with_total_size(Some(handle.size)),
+                ))
             } else {
                 TryRead::WouldBlock
             },
@@ -1063,6 +1061,8 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
             .with_coalescing(Some(ReadCoalescing::new(4 * 1024, 1024 * 1024)))
             // A read that blocks on the device costs more than the bytes between two ranges
             .with_blocking_coalescing(Some(ReadCoalescing::new(64 * 1024, 1024 * 1024)))
+            // Vectored reads of a file straight into the buffers, off direct I/O, on Linux
+            .with_reads_into(cfg!(target_os = "linux") && !self.inner.options.direct_io)
     }
 }
 
@@ -1243,6 +1243,65 @@ mod tests {
     use std::error::Error;
 
     use super::*;
+
+    /// Reads into buffers fill them in order, in vectored reads of at most `IOV_MAX` buffers,
+    /// report the size of the value, and fail past its end; a read that does not wait reads a value
+    /// just written from the page cache, where the kernel says.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn read_into_buffers() -> Result<(), Box<dyn Error>> {
+        use std::mem::MaybeUninit;
+
+        fn read(
+            store: &SyncFilesystemStore,
+            key: &StoreKey,
+            offset: u64,
+            len: usize,
+            wait: bool,
+        ) -> Result<Option<Vec<u8>>, StorageError> {
+            let mut bytes = vec![MaybeUninit::<u8>::uninit(); len];
+            let mut buffers: Vec<&mut [MaybeUninit<u8>]> = bytes.chunks_mut(2).collect();
+            let mut cursor = ReadIntoBuffers::new(&mut buffers);
+            let meta = if wait {
+                store.read_into(key, offset, &mut cursor)?
+            } else {
+                match store.try_read_into(key, offset, &mut cursor)? {
+                    TryRead::Ready(meta) => meta,
+                    _ => return Ok(None),
+                }
+            };
+            let Some(meta) = meta else {
+                return Ok(None);
+            };
+            assert!(cursor.is_full());
+            assert_eq!(meta.total_size, Some(5000));
+            // SAFETY: every byte is filled
+            Ok(Some(
+                bytes
+                    .iter()
+                    .map(|byte| unsafe { byte.assume_init() })
+                    .collect(),
+            ))
+        }
+
+        let path = tempfile::TempDir::new()?;
+        let store = SyncFilesystemStore::new(path.path())?;
+        let key = StoreKey::new("a")?;
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        store.set(&key, Bytes::from(data.clone()).into())?;
+        // 2000 buffers: two vectored reads
+        assert_eq!(
+            read(&store, &key, 7, 4000, true)?.as_deref(),
+            Some(&data[7..4007])
+        );
+        if let Some(bytes) = read(&store, &key, 7, 4000, false)? {
+            assert_eq!(bytes, data[7..4007]);
+        }
+        assert!(read(&store, &key, 4995, 10, true).is_err());
+        assert!(read(&store, &StoreKey::new("b")?, 0, 10, true)?.is_none());
+        Ok(())
+    }
 
     /// Reads through kept buffers return each value's bytes, and without kept buffers a read's
     /// bytes stay unshared, so a decode can take them back as a `Vec`.

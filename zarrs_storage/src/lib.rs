@@ -31,6 +31,7 @@ pub mod multipart;
 mod node_name;
 mod node_path;
 mod partial_read;
+mod read_into;
 pub mod storage_adapter;
 mod storage_handle;
 mod storage_sync;
@@ -49,6 +50,7 @@ pub use maybe_send_sync::{MaybeSend, MaybeSync};
 pub use multipart::AsyncMultipartWriter;
 pub use multipart::SyncMultipartWriter;
 pub use partial_read::{ObjectVersion, PartialReadMeta, PartialReadOptions, TryRead};
+pub use read_into::ReadIntoBuffers;
 pub use write_payload::WritePayload;
 
 #[cfg(feature = "async")]

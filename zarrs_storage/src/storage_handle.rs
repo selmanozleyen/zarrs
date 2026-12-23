@@ -63,8 +63,8 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         &self,
         key: &StoreKey,
         offset: u64,
-        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
-    ) -> Result<Option<()>, StorageError> {
+        buffers: &mut crate::ReadIntoBuffers<'_, '_>,
+    ) -> Result<Option<PartialReadMeta>, StorageError> {
         self.0.read_into(key, offset, buffers)
     }
 
@@ -72,8 +72,8 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits> SyncReadableStorageTraits
         &self,
         key: &StoreKey,
         offset: u64,
-        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
-    ) -> Result<TryRead<Option<()>>, StorageError> {
+        buffers: &mut crate::ReadIntoBuffers<'_, '_>,
+    ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
         self.0.try_read_into(key, offset, buffers)
     }
 

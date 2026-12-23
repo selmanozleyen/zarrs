@@ -22,6 +22,7 @@ impl ReadCoalescing {
 
 /// Consolidated read capability and optimization hints of a store.
 #[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
 pub struct ReadHints {
     /// True if `get_partial` / `get_partial_many` avoids reading the whole value.
@@ -46,6 +47,13 @@ pub struct ReadHints {
     /// (`retrieve_chunks_into`). A store that never answers `WouldBlock` (e.g. the filesystem store
     /// with direct I/O or off Linux) reads as `coalescing` hints.
     pub blocking_coalescing: Option<ReadCoalescing>,
+    /// True if [`read_into`](crate::SyncReadableStorageTraits::read_into) and
+    /// [`try_read_into`](crate::SyncReadableStorageTraits::try_read_into) read straight into the
+    /// buffers, without a copy, and report the total size of the value read.
+    ///
+    /// A reader may then read a value whose stored bytes are its decoded bytes straight into its
+    /// destination. Otherwise reading into buffers copies, which spares the reader nothing.
+    pub reads_into: bool,
     /// Minimum decoded chunk size (bytes) at which ranged parallel whole-chunk reads are worthwhile.
     ///
     /// `None` disables ranged whole-chunk reads (e.g. `MemoryStore`).
@@ -55,6 +63,13 @@ pub struct ReadHints {
 }
 
 impl ReadHints {
+    /// Set whether reads into buffers read straight into them and report the total size.
+    #[must_use]
+    pub const fn with_reads_into(mut self, reads_into: bool) -> Self {
+        self.reads_into = reads_into;
+        self
+    }
+
     /// Set whether partial reads avoid reading the whole value.
     #[must_use]
     pub const fn with_supports_get_partial(mut self, supports_get_partial: bool) -> Self {

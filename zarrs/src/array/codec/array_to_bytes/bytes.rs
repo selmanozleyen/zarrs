@@ -34,7 +34,6 @@ mod bytes_codec;
 use std::sync::Arc;
 
 pub use bytes_codec::BytesCodec;
-pub(crate) use bytes_codec::is_identity;
 use zarrs_metadata::v3::MetadataV3;
 
 use zarrs_codec::{Codec, CodecPluginV3, CodecTraitsV3};

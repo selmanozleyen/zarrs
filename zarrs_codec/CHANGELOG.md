@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add `ArrayBytesFixedDisjointView::regions_mut`, the contiguous regions of a view as slices, and implement `is_decode_passthrough` for `CodecChainBound` (that of its array-to-bytes codec, for a chain of only that codec)
 - Add `ArrayToBytesCodecTraits::encode_payload` returning a `BytePayload` (defaulting to `BytePayload::Single(self.encode(...))` and forwarded by `CodecChainBound` when `bytes_to_bytes` is empty)
 - Add `ArrayToBytesCodecTraits::supports_ranged_whole_decode` (defaulting to `self.as_subchunking().is_some()` and forwarded by `CodecChainBound` when `bytes_to_bytes` is empty)
 - Move `CodecChain` and `CodecChainBound` (with `CodecChainBound::new`) from `zarrs` into `zarrs_codec`
