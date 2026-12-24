@@ -5,10 +5,11 @@
 //! Each chunk is first read without waiting for data I/O while the store serves such reads (e.g.
 //! from the OS page cache, see
 //! [`try_get_partial_many`](SyncReadableStorageTraits::try_get_partial_many)), then, if they would
-//! wait, with requests coalesced for reads that wait. With more than half as many chunks as Rayon
-//! threads (so each chunk would have a single thread), each chunk is read on a reader thread, many
-//! at a time, its larger decode steps running single-threaded on Rayon as its bytes land;
-//! otherwise on Rayon, with at least two threads for each chunk.
+//! wait, with requests coalesced for reads that wait. With two or more chunks and more than half
+//! as many as Rayon threads (so on Rayon each would have a single thread), each chunk is read on a
+//! reader thread, many at a time, its larger decode steps running single-threaded on Rayon as its
+//! bytes land (with the `async` feature); otherwise the chunks are read and decoded on Rayon,
+//! sharing its threads.
 //!
 //! The selection of a chunk whose stored bytes are its elements is read straight into its target
 //! from a store that reads into buffers
@@ -140,15 +141,17 @@ impl PreparedSlot {
 /// ([`ReadHints::blocking_coalescing`]) if the store answered that its reads would block or could
 /// not tell, else by [`ReadHints::coalescing`].
 ///
-/// With more than half as many chunks as [`Resources::compute_target`] Rayon threads, so that on
-/// Rayon each chunk would have a single thread (and with the `async` feature, not from a Rayon
-/// worker, an I/O pool worker or another executor), each chunk is read on one of as many reader
+/// With two or more chunks and more than half as many as [`Resources::compute_target`] Rayon
+/// threads, so that on Rayon each would have a single thread (and with the `async` feature, not
+/// from a Rayon worker, an I/O pool worker or another executor), each chunk is read on one of as
+/// many reader
 /// threads as the larger of [`Resources::io_target`] and those Rayon threads (at most 128), as
 /// many at a time as fit [`Resources::fetched_bytes_limit`], with up to [`Resources::io_target`]
 /// requests that wait in flight. Each of its decode steps of at least
 /// [`Resources::compute_offload_threshold`] bytes runs single-threaded on Rayon as its bytes land;
-/// a smaller one runs on the reader. Otherwise each chunk is read and decoded on Rayon, sharing
-/// the threads, at least two for each chunk.
+/// a smaller one runs on the reader. Otherwise each chunk is read and decoded on Rayon, the chunks
+/// sharing the threads (at least two each with at most half as many chunks as threads; a single
+/// chunk on the calling thread).
 ///
 /// The selection of a chunk whose stored bytes are its elements (its codecs pass its bytes through,
 /// alone or as the subchunk codecs of a shard) is read straight into its target from a store that
@@ -216,13 +219,15 @@ where
 
     let cached = CachedReads::new(&reader);
 
-    // Chunks that would each have a single Rayon thread (more than half as many chunks as threads)
-    // gain nothing from reading on Rayon: a reader pool and a decode pool, so the reads wait on
-    // readers, not on Rayon threads, and only the decode steps that are worth it wake Rayon. A
-    // two-step read blocks on its reads and decodes, so not from a Rayon worker, which may be
-    // needed to run them, a reader, or within another executor.
+    // Two or more chunks that would each have a single Rayon thread (more than half as many chunks
+    // as threads) gain nothing from reading on Rayon: a reader pool and a decode pool, so the reads
+    // wait on readers, not on Rayon threads, and only the decode steps that are worth it wake
+    // Rayon. (A single chunk is read on the calling thread.) A two-step read blocks on its reads
+    // and decodes, so not from a Rayon worker, which may be needed to run them, a reader, or
+    // within another executor.
     #[cfg(all(feature = "async", not(target_arch = "wasm32")))]
-    if threads / decoders < 2
+    if num_chunks > 1
+        && threads / decoders < 2
         && rayon::current_thread_index().is_none()
         && !super::io_pool::IoPool::in_any_pool()
         && futures::executor::enter().is_ok()
@@ -242,8 +247,8 @@ where
         );
     }
 
-    // At most half as many chunks as threads share the threads, at least two each; the reads of a
-    // chunk may overlap
+    // The chunks share the threads (a single chunk on this thread); the reads of a chunk may
+    // overlap
     let chunk_resources = resources.clone().with_compute_target(threads / decoders);
     (0..num_chunks)
         .concurrent_limit(decoders)
@@ -1800,12 +1805,12 @@ mod tests {
     use super::*;
     use crate::array::{ArrayBuilder, ArrayBytesFixedDisjointView, ArraySubset, data_type};
 
-    /// Read box lists and whole chunks of a sharded and an unsharded array, with more decode
-    /// threads than chunks and fewer (with the `async` feature, a two-step read of a store that
-    /// serves every read without waiting).
+    /// Read box lists and whole chunks of a sharded and an unsharded array, with at least twice as
+    /// many decode threads as chunks and fewer (with the `async` feature, a two-step read of a
+    /// store that serves every read without waiting).
     #[test]
     fn retrieve_chunks_into_box_lists() -> Result<(), Box<dyn std::error::Error>> {
-        for (sharded, threads) in itertools::iproduct!([false, true], [2, 4]) {
+        for (sharded, threads) in itertools::iproduct!([false, true], [2, 6]) {
             let store = Arc::new(MemoryStore::default());
             let mut builder = ArrayBuilder::new(vec![12, 8], vec![4, 8], data_type::uint16(), 7u16);
             if sharded {
@@ -2514,9 +2519,11 @@ mod tests {
     fn retrieve_chunks_into_reads_without_waiting_first() -> Result<(), Box<dyn std::error::Error>>
     {
         use std::sync::atomic::Ordering::SeqCst;
-        for (sharded, decoders, threshold) in
-            itertools::iproduct!([false, true], [2, 8, 16], [Some(0), Some(64 * 1024), None])
-        {
+        for (sharded, decoders, threshold) in itertools::iproduct!(
+            [false, true],
+            [2, 8, 15, 16],
+            [Some(0), Some(64 * 1024), None]
+        ) {
             let (store, array) = eight_chunks(sharded)?;
             let slow = Arc::new(SlowStore::new(store, Duration::from_millis(1)));
             let served: Vec<StoreKey> = (0..8)
@@ -3194,8 +3201,8 @@ mod tests {
             (None, true, true, (0, apart)),
             (None, false, false, (0, apart)),
         ];
-        // Inline (as many decoders as shards) and in two steps (fewer)
-        for ((serves, blocking, caller, expected), threads) in itertools::iproduct!(cases, [2, 1]) {
+        // On Rayon (twice as many decoders as shards) and in two steps (fewer)
+        for ((serves, blocking, caller, expected), threads) in itertools::iproduct!(cases, [4, 1]) {
             let slow = Arc::new(SlowStore::new(store.clone(), Duration::ZERO));
             *slow.coalescing.lock().unwrap() = Some(ReadCoalescing::new(0, 1 << 20));
             *slow.blocking_coalescing.lock().unwrap() =

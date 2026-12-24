@@ -184,10 +184,10 @@ impl Resources {
     /// the async executor. When `None` (or on `wasm32`, or when polled on a Rayon thread), compute
     /// steps run inline on the polling task.
     ///
-    /// A [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into) of more than
-    /// half as many chunks as [`compute_target`](Self::compute_target) threads offloads the decode
-    /// steps of its reader threads likewise, so with `None` it decodes on its readers, up to
-    /// [`io_target`](Self::io_target) chunks at once.
+    /// A [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into) that reads on
+    /// reader threads (with the `async` feature, two or more chunks and more than half as many as
+    /// [`compute_target`](Self::compute_target) threads) offloads their decode steps likewise, so
+    /// with `None` it decodes on its readers, as many chunks at once as it has readers.
     #[must_use]
     pub fn compute_offload_threshold(&self) -> Option<u64> {
         self.compute_offload_threshold
