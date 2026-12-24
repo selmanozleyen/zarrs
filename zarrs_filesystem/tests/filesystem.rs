@@ -56,6 +56,10 @@ fn filesystem() -> Result<(), Box<dyn Error>> {
         read_hints.coalescing,
         Some(zarrs_storage::ReadCoalescing::new(4 * 1024, 1024 * 1024))
     );
+    assert_eq!(
+        read_hints.blocking_coalescing,
+        Some(zarrs_storage::ReadCoalescing::new(64 * 1024, 1024 * 1024))
+    );
     assert!(read_hints.ranged_read_min_bytes.is_none());
     // let store = SyncFilesystemStore::new("tests/data/store")?.sorted();
     zarrs_storage::store_test::store_write(&store)?;
