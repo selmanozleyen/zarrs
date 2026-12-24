@@ -33,18 +33,20 @@ pub struct ReadHints {
     /// Optional range coalescing hint for reads not known to block on data I/O (e.g. 4 KiB / 1 MiB
     /// for a local filesystem; `None` in memory).
     pub coalescing: Option<ReadCoalescing>,
-    /// Optional range coalescing hint for reads known to block on data I/O: those the store
+    /// Optional range coalescing hint for reads that may block on data I/O: those the store
     /// answered [`TryRead::WouldBlock`](crate::TryRead::WouldBlock) for, from
-    /// [`try_get_partial_many`](crate::SyncReadableStorageTraits::try_get_partial_many).
+    /// [`try_get_partial_many`](crate::SyncReadableStorageTraits::try_get_partial_many), or could
+    /// not tell for ([`TryRead::Unsupported`](crate::TryRead::Unsupported)).
     ///
     /// Such a read waits for the device, which costs more than reading the bytes between two
     /// ranges further apart than [`coalescing`](Self::coalescing) merges (e.g. 64 KiB / 1 MiB for a
     /// local filesystem, under its default 128 KiB readahead). `None` coalesces them as
     /// `coalescing` does; `max_coalesced_bytes == 0` disables coalescing for them.
     ///
-    /// Only a read that first tries not to wait knows it blocks: zarrs' multi-chunk read
-    /// (`retrieve_chunks_into`). A store that never answers `WouldBlock` (e.g. the filesystem store
-    /// with direct I/O or off Linux) reads as `coalescing` hints.
+    /// Only a read that first tries not to wait asks: zarrs' multi-chunk read
+    /// (`retrieve_chunks_into`). A store that cannot tell whether a read blocks (e.g. the
+    /// filesystem store with direct I/O, off Linux, or on a network file system without kept file
+    /// handles) has all of those reads that wait coalesced so, as they may block.
     pub blocking_coalescing: Option<ReadCoalescing>,
     /// Minimum decoded chunk size (bytes) at which ranged parallel whole-chunk reads are worthwhile.
     ///

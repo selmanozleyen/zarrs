@@ -136,8 +136,8 @@ impl PreparedSlot {
 /// cache), with requests coalesced as the store hints ([`ReadHints::coalescing`]). A chunk the
 /// store does not serve so is then read with waiting, on the same thread, with requests coalesced
 /// by [`Resources::read_coalescing`] if set, else by the store's hint for reads that block
-/// ([`ReadHints::blocking_coalescing`]) if the store answered that its reads would block, else by
-/// [`ReadHints::coalescing`].
+/// ([`ReadHints::blocking_coalescing`]) if the store answered that its reads would block or could
+/// not tell, else by [`ReadHints::coalescing`].
 ///
 /// With more chunks than [`Resources::compute_target`] Rayon threads (and the `async` feature, not
 /// from a Rayon worker, an I/O pool worker or another executor), each chunk is read on one of as
@@ -366,11 +366,13 @@ enum Tried {
 
 impl Tried {
     /// The resources of the read that waits of a chunk that was not served: its requests
-    /// coalesced by [`ReadHints::blocking_coalescing`] if the store answered they would block,
-    /// unless the caller sets [`Resources::read_coalescing`].
+    /// coalesced by [`ReadHints::blocking_coalescing`] if the store answered they would block, or
+    /// could not tell (as they may), unless the caller sets [`Resources::read_coalescing`].
     fn resources(self, resources: &Resources, hints: ReadHints) -> Resources {
         match (self, hints.blocking_coalescing) {
-            (Self::WouldBlock, Some(blocking)) if resources.read_coalescing().is_none() => {
+            (Self::WouldBlock | Self::Unsupported, Some(blocking))
+                if resources.read_coalescing().is_none() =>
+            {
                 resources.clone().with_read_coalescing(Some(blocking))
             }
             _ => resources.clone(),
@@ -3174,14 +3176,17 @@ mod tests {
             .collect();
         // Each shard's index, then its 4 data ranges: 4 requests, or 1 merged
         let (apart, merged) = (2 + 2 * 4, 2 + 2);
-        // (keys served without waiting, blocking hint, caller's coalescing, requests served and
-        // waited); the caller's coalescing merges nothing
+        // (keys served without waiting, if the store serves such reads; blocking hint, caller's
+        // coalescing, requests served and waited); the caller's coalescing merges nothing, and a
+        // store that cannot tell whether a read blocks has its reads coalesced as if they block
         let cases = vec![
             (Some(keys.clone()), true, false, (apart, 0)),
             (Some(vec![]), true, false, (0, merged)),
             (Some(vec![]), true, true, (0, apart)),
             (Some(vec![]), false, false, (0, apart)),
-            (None, true, false, (0, apart)),
+            (None, true, false, (0, merged)),
+            (None, true, true, (0, apart)),
+            (None, false, false, (0, apart)),
         ];
         // Inline (as many decoders as shards) and in two steps (fewer)
         for ((serves, blocking, caller, expected), threads) in itertools::iproduct!(cases, [2, 1]) {
