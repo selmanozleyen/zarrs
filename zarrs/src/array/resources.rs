@@ -187,7 +187,8 @@ impl Resources {
     /// A [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into) that reads on
     /// reader threads (with the `async` feature, two or more chunks and more than half as many as
     /// [`compute_target`](Self::compute_target) threads) offloads their decode steps likewise, so
-    /// with `None` it decodes on its readers, as many chunks at once as it has readers.
+    /// with `None` it decodes where each chunk's read is (its reader, or the request thread that
+    /// finished the request it waited for).
     #[must_use]
     pub fn compute_offload_threshold(&self) -> Option<u64> {
         self.compute_offload_threshold

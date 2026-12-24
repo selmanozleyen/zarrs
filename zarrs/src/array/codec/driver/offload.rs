@@ -76,64 +76,51 @@ pub(crate) fn should_offload(work_bytes: u64, resources: &Resources) -> bool {
 /// Spawning occurs eagerly so `f` is moved directly onto Rayon rather than held across `.await`
 /// inside the caller's future state machine. If `f` panics on the Rayon thread, the panic payload
 /// is resumed on the awaiting task. If the returned future is dropped before `f` completes, `f`
-/// runs to completion on Rayon and drops its result safely.
+/// runs to completion on Rayon and its result is dropped there.
+///
+/// The step is counted in the [`OffloadScope`] the calling thread has entered, if any, until its
+/// result is taken by the awaiting task or dropped: so a task woken by the result sees the step
+/// finished, and no part of it outlives the count.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn spawn_on_rayon<F, R>(f: F) -> impl std::future::Future<Output = Result<R, CodecError>>
 where
     F: FnOnce() -> Result<R, CodecError> + Send + 'static,
     R: Send + 'static,
 {
-    // An offload is counted by the scope of the thread that polls the drive, if it has one
-    let in_scope = OffloadScope::enter_job();
-    let result = run_spawned(
-        |job| {
-            rayon::spawn(move || {
-                job();
-                drop(in_scope);
-            });
-        },
-        f,
-    );
-    async move {
-        result.await.unwrap_or_else(|| {
-            Err(CodecError::Other(
-                "rayon compute offload worker terminated without sending a result".to_string(),
-            ))
-        })
-    }
-}
-
-/// Run `f` as the job given to `spawn`, returning a future of its result that resumes its panic,
-/// or [`None`] if the job was dropped without running.
-#[cfg(not(target_arch = "wasm32"))]
-fn run_spawned<F, R>(
-    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>),
-    f: F,
-) -> impl std::future::Future<Output = Option<R>>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
+    // Dropped in order, should the job be dropped without running: `f`, then the count
+    let job = (f, OffloadScope::enter_job());
     let (tx, rx) = futures::channel::oneshot::channel();
-    spawn(Box::new(move || {
-        let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
-    }));
+    rayon::spawn(move || {
+        // The whole tuple, captured as one, so it drops in order
+        let job = job;
+        let (f, in_scope) = job;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        // A send to a dropped future drops the result, then the count
+        let _ = tx.send((result, in_scope));
+    });
     async move {
         match rx.await {
-            Ok(Ok(result)) => Some(result),
-            Ok(Err(panic_payload)) => std::panic::resume_unwind(panic_payload),
-            Err(futures::channel::oneshot::Canceled) => None,
+            Ok((result, in_scope)) => {
+                drop(in_scope);
+                result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }
+            Err(futures::channel::oneshot::Canceled) => Err(CodecError::Other(
+                "rayon compute offload worker terminated without sending a result".to_string(),
+            )),
         }
     }
 }
 
-/// The compute steps offloaded by [`spawn_on_rayon`] from a thread running
-/// [`with_offload_scope`] that have not finished.
+/// The compute steps offloaded by [`spawn_on_rayon`] from a thread while it has entered the scope
+/// ([`OffloadScope::enter`]) that have not finished.
+///
+/// A drive polled within the scope (entered for each poll, on whichever thread polls it) may hold
+/// borrows (for example of its output target) in its `'static` steps, as long as what they borrow
+/// is not used again before the scope's steps have finished.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct OffloadScope {
+pub(crate) struct OffloadScope {
     state: std::sync::Mutex<OffloadScopeState>,
-    finished: std::sync::Condvar,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -141,9 +128,8 @@ struct OffloadScope {
 struct OffloadScopeState {
     /// The steps that have not finished.
     running: usize,
-    /// Set once the thread of the scope waits for `running` to reach 0; never cleared, as no step
-    /// starts after.
-    waiting: bool,
+    /// The task waiting for `running` to reach 0 ([`OffloadScope::finished`]), if any.
+    waker: Option<std::task::Waker>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -171,6 +157,32 @@ impl OffloadScope {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Run `f` on this thread, counting the steps it offloads from this thread in `self`.
+    pub(crate) fn enter<R>(self: &Arc<Self>, f: impl FnOnce() -> R) -> R {
+        let outer = OFFLOAD_SCOPE.replace(Some(Arc::clone(self)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        OFFLOAD_SCOPE.set(outer);
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// Whether every step counted in `self` has finished.
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        self.lock().running == 0
+    }
+
+    /// Wait until every step counted in `self` has finished.
+    pub(crate) fn finished(&self) -> impl std::future::Future<Output = ()> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut state = self.lock();
+            if state.running == 0 {
+                return std::task::Poll::Ready(());
+            }
+            state.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        })
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -179,41 +191,19 @@ impl Drop for OffloadScopeJob {
         if let Some(scope) = &self.0 {
             let mut state = scope.lock();
             state.running -= 1;
-            // Only the thread of the scope waits on `finished`, for `running` to reach 0 once `f`
-            // has returned: wake it only if it waits already, as most steps finish before then
-            let wake = state.running == 0 && state.waiting;
+            // Wake the task that waits for `running` to reach 0, if one waits already (most steps
+            // finish before then), once the lock is free
+            let waker = if state.running == 0 {
+                state.waker.take()
+            } else {
+                None
+            };
             drop(state);
-            if wake {
-                scope.finished.notify_all();
+            if let Some(waker) = waker {
+                waker.wake();
             }
         }
     }
-}
-
-/// Run `f` on this thread, then wait until every compute step that [`spawn_on_rayon`] offloaded
-/// from this thread has finished, also when `f` returns early, drops the futures of those steps,
-/// or panics.
-///
-/// A step is counted on the thread that spawns it. The offload driver spawns only from the thread
-/// that polls it (never from a Rayon worker), so a drive polled inside `f` on this thread may hold
-/// borrows from the caller (for example its output target) in its `'static` task: none of its
-/// steps outlives this call. A step spawned from any other thread is not waited for.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_offload_scope<R>(f: impl FnOnce() -> R) -> R {
-    let scope = Arc::new(OffloadScope::default());
-    let outer = OFFLOAD_SCOPE.replace(Some(Arc::clone(&scope)));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    OFFLOAD_SCOPE.set(outer);
-    let mut state = scope.lock();
-    while state.running > 0 {
-        state.waiting = true;
-        state = scope
-            .finished
-            .wait(state)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-    drop(state);
-    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Total fetched byte length carried by `reads`.
@@ -1707,8 +1697,9 @@ where
 /// identically to [`async_drive`].
 ///
 /// Tasks must be `'static` so cancelling (dropping) the returned future while an offloaded compute
-/// step is still running on Rayon remains memory-safe, unless the drive is polled inside
-/// [`with_offload_scope`] on the scope's thread, which outlives every step it offloads.
+/// step is still running on Rayon remains memory-safe, unless whatever they borrow is not used
+/// again before every step offloaded while the drive was polled has finished (as the reads of
+/// [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into) wait for).
 ///
 /// # Errors
 /// Returns [`CodecIoError`] if codec planning or compute fails, if `task` yields a write outcome,
@@ -1738,11 +1729,47 @@ mod tests {
 
     use super::*;
 
-    /// A step whose future was dropped has finished by the time its scope returns.
+    /// A step whose future was dropped has finished once its scope's steps have, also when the
+    /// scope was entered by code that panicked.
     #[test]
     fn offload_scope_waits_for_dropped_steps() {
+        for panics in [false, true] {
+            let done = Arc::new(AtomicBool::new(false));
+            let scope = Arc::new(OffloadScope::default());
+            let entered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scope.enter(|| {
+                    let done = Arc::clone(&done);
+                    drop(spawn_on_rayon(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        done.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }));
+                    assert!(!panics, "scope body");
+                });
+            }));
+            assert_eq!(entered.is_err(), panics);
+            futures::executor::block_on(scope.finished());
+            assert!(done.load(Ordering::SeqCst));
+        }
+    }
+
+    /// A step is finished by the time its result wakes the task awaiting it, and a task waiting
+    /// for the steps of a scope is woken once a dropped step finishes.
+    #[test]
+    fn offload_scope_counts_a_step_until_its_result() {
+        let scope = Arc::new(OffloadScope::default());
+        let step = scope.enter(|| {
+            spawn_on_rayon(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(())
+            })
+        });
+        assert!(!scope.is_finished());
+        futures::executor::block_on(step).unwrap();
+        assert!(scope.is_finished());
+
         let done = Arc::new(AtomicBool::new(false));
-        with_offload_scope(|| {
+        scope.enter(|| {
             let done = Arc::clone(&done);
             drop(spawn_on_rayon(move || {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1750,25 +1777,7 @@ mod tests {
                 Ok(())
             }));
         });
-        assert!(done.load(Ordering::SeqCst));
-    }
-
-    /// A panic in the scope still waits for its steps before resuming.
-    #[test]
-    fn offload_scope_waits_before_resuming_a_panic() {
-        let done = Arc::new(AtomicBool::new(false));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_offload_scope(|| {
-                let done = Arc::clone(&done);
-                drop(spawn_on_rayon(move || {
-                    std::thread::sleep(Duration::from_millis(50));
-                    done.store(true, Ordering::SeqCst);
-                    Ok(())
-                }));
-                panic!("scope body");
-            });
-        }));
-        assert!(result.is_err());
+        futures::executor::block_on(scope.finished());
         assert!(done.load(Ordering::SeqCst));
     }
 }

@@ -74,10 +74,10 @@ struct PoolState {
 
 /// Lazily spawned thread pool dedicated strictly to blocking storage I/O calls.
 ///
-/// Worker threads never run nested `IoPool` scopes, and never wait on Rayon work but the decodes
-/// a chunk reader offloads itself (Rayon never waits on a worker), nor on another pool but a chunk
-/// reader on the requests it spawns onto a pool of their own, preventing pool starvation or
-/// lock-order deadlocks.
+/// Worker threads never run nested `IoPool` scopes and never wait on Rayon work (Rayon never waits
+/// on a worker). A chunk reader may wait for a request permit, which requests give back as they
+/// finish, waiting for nothing but their store. This prevents pool starvation or lock-order
+/// deadlocks.
 pub(super) struct IoPool {
     id: usize,
     max_threads: usize,
@@ -109,6 +109,12 @@ impl IoPool {
     pub(super) fn global() -> &'static Self {
         static GLOBAL: OnceLock<IoPool> = OnceLock::new();
         GLOBAL.get_or_init(|| Self::new(MAX_GLOBAL_IO_THREADS))
+    }
+
+    /// Returns `true` if the current thread is a worker of this pool.
+    #[cfg(feature = "async")]
+    pub(super) fn is_current(&self) -> bool {
+        CURRENT_POOL_ID.get() == self.id
     }
 
     /// Returns `true` if the current thread is a worker of any [`IoPool`].
