@@ -5,9 +5,10 @@
 //! Each chunk is first read without waiting for data I/O while the store serves such reads (e.g.
 //! from the OS page cache, see
 //! [`try_get_partial_many`](SyncReadableStorageTraits::try_get_partial_many)), then, if they would
-//! wait, with requests coalesced for reads that wait. With more chunks than Rayon threads, each
-//! chunk is read on a reader thread, many at a time, its larger decode steps running
-//! single-threaded on Rayon as its bytes land; otherwise on a Rayon thread.
+//! wait, with requests coalesced for reads that wait. With more than half as many chunks as Rayon
+//! threads (so each chunk would have a single thread), each chunk is read on a reader thread, many
+//! at a time, its larger decode steps running single-threaded on Rayon as its bytes land;
+//! otherwise on Rayon, with at least two threads for each chunk.
 //!
 //! The selection of a chunk whose stored bytes are its elements is read straight into its target
 //! from a store that reads into buffers
@@ -139,14 +140,15 @@ impl PreparedSlot {
 /// ([`ReadHints::blocking_coalescing`]) if the store answered that its reads would block or could
 /// not tell, else by [`ReadHints::coalescing`].
 ///
-/// With more chunks than [`Resources::compute_target`] Rayon threads (and the `async` feature, not
-/// from a Rayon worker, an I/O pool worker or another executor), each chunk is read on one of as
-/// many reader threads as the larger of [`Resources::io_target`] and those Rayon threads (at most
-/// 128), as many at a time as fit [`Resources::fetched_bytes_limit`], with up to
-/// [`Resources::io_target`] requests that wait in flight. Each of its decode steps of at least
+/// With more than half as many chunks as [`Resources::compute_target`] Rayon threads, so that on
+/// Rayon each chunk would have a single thread (and with the `async` feature, not from a Rayon
+/// worker, an I/O pool worker or another executor), each chunk is read on one of as many reader
+/// threads as the larger of [`Resources::io_target`] and those Rayon threads (at most 128), as
+/// many at a time as fit [`Resources::fetched_bytes_limit`], with up to [`Resources::io_target`]
+/// requests that wait in flight. Each of its decode steps of at least
 /// [`Resources::compute_offload_threshold`] bytes runs single-threaded on Rayon as its bytes land;
-/// a smaller one runs on the reader. Otherwise each chunk is read and decoded on a Rayon thread,
-/// sharing the threads when there are fewer chunks than threads.
+/// a smaller one runs on the reader. Otherwise each chunk is read and decoded on Rayon, sharing
+/// the threads, at least two for each chunk.
 ///
 /// The selection of a chunk whose stored bytes are its elements (its codecs pass its bytes through,
 /// alone or as the subchunk codecs of a shard) is read straight into its target from a store that
@@ -214,11 +216,13 @@ where
 
     let cached = CachedReads::new(&reader);
 
-    // More chunks than decoders: a reader pool and a decode pool. A two-step read blocks on its
-    // reads and decodes, so not from a Rayon worker, which may be needed to run them, a reader,
-    // or within another executor.
+    // Chunks that would each have a single Rayon thread (more than half as many chunks as threads)
+    // gain nothing from reading on Rayon: a reader pool and a decode pool, so the reads wait on
+    // readers, not on Rayon threads, and only the decode steps that are worth it wake Rayon. A
+    // two-step read blocks on its reads and decodes, so not from a Rayon worker, which may be
+    // needed to run them, a reader, or within another executor.
     #[cfg(all(feature = "async", not(target_arch = "wasm32")))]
-    if num_chunks > threads
+    if threads / decoders < 2
         && rayon::current_thread_index().is_none()
         && !super::io_pool::IoPool::in_any_pool()
         && futures::executor::enter().is_ok()
@@ -238,7 +242,8 @@ where
         );
     }
 
-    // Fewer chunks than threads share the threads; the reads of a chunk may overlap
+    // At most half as many chunks as threads share the threads, at least two each; the reads of a
+    // chunk may overlap
     let chunk_resources = resources.clone().with_compute_target(threads / decoders);
     (0..num_chunks)
         .concurrent_limit(decoders)
@@ -2500,16 +2505,17 @@ mod tests {
         Ok((store, array))
     }
 
-    /// Only a chunk whose reads would wait is read with reads that wait. With more chunks than
-    /// decoders, every chunk is read on a reader, which first tries without waiting, with its
-    /// decode steps on Rayon or on the reader by the offload threshold; else on a decoder.
+    /// Only a chunk whose reads would wait is read with reads that wait. With more than half as
+    /// many chunks as decoders (so each would have a single decoder), every chunk is read on a
+    /// reader, which first tries without waiting, with its decode steps on Rayon or on the reader
+    /// by the offload threshold; else on the decoders, at least two for each chunk.
     #[cfg(feature = "async")]
     #[test]
     fn retrieve_chunks_into_reads_without_waiting_first() -> Result<(), Box<dyn std::error::Error>>
     {
         use std::sync::atomic::Ordering::SeqCst;
         for (sharded, decoders, threshold) in
-            itertools::iproduct!([false, true], [2, 8], [Some(0), Some(64 * 1024), None])
+            itertools::iproduct!([false, true], [2, 8, 16], [Some(0), Some(64 * 1024), None])
         {
             let (store, array) = eight_chunks(sharded)?;
             let slow = Arc::new(SlowStore::new(store, Duration::from_millis(1)));
@@ -2527,8 +2533,8 @@ mod tests {
             let waited = slow.waited.lock().unwrap().clone();
             assert!(!waited.is_empty());
             assert!(waited.iter().all(|key| !served.contains(key)), "{waited:?}");
-            assert_eq!(slow.on_rayon.load(SeqCst) == 0, decoders < 8);
-            assert_eq!(slow.served_on_rayon.load(SeqCst) == 0, decoders < 8);
+            assert_eq!(slow.on_rayon.load(SeqCst) == 0, decoders < 16);
+            assert_eq!(slow.served_on_rayon.load(SeqCst) == 0, decoders < 16);
             assert!(slow.tries.load(SeqCst) >= served.len());
         }
         Ok(())
