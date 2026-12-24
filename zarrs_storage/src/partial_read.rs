@@ -1,4 +1,4 @@
-//! Metadata and conditional options for partial storage reads.
+//! Metadata and conditional options for partial storage reads, and reads that do not wait.
 
 use std::fmt;
 use std::sync::Arc;
@@ -94,6 +94,21 @@ impl<'a> PartialReadOptions<'a> {
         self.if_match = if_match;
         self
     }
+}
+
+/// The result of a read that does not wait for data I/O, such as
+/// [`try_get_partial_many`](crate::SyncReadableStorageTraits::try_get_partial_many).
+#[derive(Debug)]
+#[must_use]
+#[non_exhaustive]
+pub enum TryRead<T> {
+    /// The read was served without waiting, e.g. from memory or the OS page cache.
+    Ready(T),
+    /// The read would wait for data I/O (or the store cannot tell for this read); nothing was
+    /// read.
+    WouldBlock,
+    /// The store never serves a read without waiting.
+    Unsupported,
 }
 
 #[cfg(test)]

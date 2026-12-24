@@ -1,6 +1,7 @@
 //! Sans-I/O task drivers over synchronous and asynchronous byte handles.
 
 mod budget;
+mod chunk_reads;
 mod coalesce;
 #[cfg(not(target_arch = "wasm32"))]
 mod io_pool;
@@ -13,13 +14,17 @@ mod offload;
 mod prefetch;
 
 #[cfg(feature = "async")]
+pub(crate) use chunk_reads::retrieve_chunks_with;
+pub use chunk_reads::{ChunkRead, ChunkReadError, PreparedSlot, retrieve_chunks_into};
+
+#[cfg(feature = "async")]
 pub use offload::async_drive_offload;
-#[cfg(all(feature = "async", not(target_arch = "wasm32")))]
-pub(crate) use offload::spawn_on_rayon;
 #[cfg(feature = "async")]
 pub(crate) use offload::{
     async_drive_offload_plain, async_drive_prepare_then_offload, offload_active, should_offload,
 };
+#[cfg(all(feature = "async", not(target_arch = "wasm32")))]
+pub(crate) use offload::{OffloadScope, spawn_on_rayon};
 
 use std::ops::ControlFlow;
 #[cfg(not(target_arch = "wasm32"))]

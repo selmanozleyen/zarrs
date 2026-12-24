@@ -1067,6 +1067,75 @@ fn conditional_if_match_concurrent_overwrite_fallback() {
     assert!(store.stats().if_match_calls > 0);
     assert!(store.stats().get_calls > 0);
 
+    // Sync multi-shard retrieve_array_subset, whole and partial shards, inline and (with the
+    // `async` feature) with the shards read on the reader pool
+    let mut expected_all = v2_data.clone();
+    expected_all.extend_from_slice(&v2_data);
+    let straddle = ArraySubset::new_with_ranges(&[16..48, 0..16]);
+    let expected_straddle: Vec<u32> = (16..48)
+        .flat_map(|r| v2_data[(r % 32) * 32..(r % 32) * 32 + 16].to_vec())
+        .collect();
+    let pooled = Resources::default()
+        .with_compute_target(1)
+        .with_sync_io_pool_threshold(Some(std::time::Duration::ZERO));
+    for res in [&res, &pooled] {
+        reset_for_overwrite();
+        let got: Vec<u32> = array
+            .retrieve_array_subset(&array.subset_all(), res)
+            .unwrap();
+        assert_eq!(got, expected_all);
+        assert!(store.stats().if_match_calls > 0);
+        assert!(store.stats().get_calls > 0);
+
+        reset_for_overwrite();
+        let got: Vec<u32> = array.retrieve_array_subset(&straddle, res).unwrap();
+        assert_eq!(got, expected_straddle);
+        assert!(store.stats().if_match_calls > 0);
+        assert!(store.stats().get_calls > 0);
+    }
+
+    // A kept shard index is dropped when its shard changes during a read, so the next read
+    // prepares it again rather than re-reading the whole shard
+    {
+        use zarrs::array::CodecOptions;
+        use zarrs::array::codec::driver::{ChunkRead, PreparedSlot, retrieve_chunks_into};
+        use zarrs::array::codec::plan::PlanIndexer;
+        let storage: Arc<dyn SyncReadableStorageTraits> = store.clone();
+        let quarter = ArraySubset::new_with_ranges(&[0..16, 0..16]);
+        let expected: Vec<u32> = (0..16)
+            .flat_map(|r| v2_data[r * 32..r * 32 + 16].to_vec())
+            .collect();
+        let slot = PreparedSlot::new();
+        let read = |slot: &PreparedSlot| -> Vec<u32> {
+            let mut buf = vec![0u32; 16 * 16];
+            let target = u32_target(bytemuck::cast_slice_mut(&mut buf), &[16, 16]);
+            retrieve_chunks_into(
+                &array.codecs_bound(),
+                &storage,
+                vec![ChunkRead {
+                    key: key0.clone(),
+                    shape: array.chunk_shape(&[0, 0]).unwrap(),
+                    indexer: PlanIndexer::Borrowed(&quarter),
+                    target,
+                    prepared: Some(slot),
+                }],
+                &CodecOptions::default(),
+                &res,
+            )
+            .unwrap();
+            buf
+        };
+        reset_for_overwrite();
+        assert_eq!(read(&slot), expected);
+        assert!(store.stats().get_calls > 0);
+        assert!(!slot.is_filled());
+        store.set_hook(MutationHook::None);
+        store.clear_stats();
+        assert_eq!(read(&slot), expected);
+        assert_eq!(store.stats().get_calls, 0);
+        assert!(slot.is_filled());
+    }
+
     // Async paths (including OwnedOutput C-order multi-shard and F-order with Rayon offload!)
     #[cfg(feature = "async")]
     futures::executor::block_on(async {

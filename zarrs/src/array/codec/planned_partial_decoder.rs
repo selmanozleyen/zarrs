@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
-use crate::array::Resources;
+use crate::array::{CodecChainBound, Resources};
 use zarrs_chunk_grid::{ArraySubset, ChunkGrid, Indexer};
 #[cfg(feature = "async")]
 use zarrs_codec::plan::OwnedFixedTarget;
@@ -17,7 +17,7 @@ use zarrs_codec::{
 };
 use zarrs_data_type::DataType;
 use zarrs_storage::byte_range::ByteRangeIterator;
-use zarrs_storage::{Bytes, StorageError};
+use zarrs_storage::{Bytes, ReadHints, StorageError};
 
 #[cfg(feature = "async")]
 use super::{
@@ -165,7 +165,9 @@ pub struct PlannedArrayPartialDecoder<H: ?Sized> {
     io_hint: driver::SyncIoHint,
 }
 
-fn expect_prepared_value(value: TaskValue<'_>) -> Result<Arc<dyn PreparedDecoder>, CodecError> {
+pub(crate) fn expect_prepared_value(
+    value: TaskValue<'_>,
+) -> Result<Arc<dyn PreparedDecoder>, CodecError> {
     if let TaskValue::Prepared(prepared) = value {
         Ok(prepared)
     } else {
@@ -230,7 +232,7 @@ fn take_decode_many_output(output: DecodeManySlot) -> Result<Vec<ArrayBytes<'sta
 /// Keeping both phases in one task allows the driver to share its per-drive prefetch window and
 /// conditional `if_match` version token across the initial metadata/index fetch and subsequent
 /// subchunk range fetches.
-fn plan_ranged_whole_decode_static(
+pub(crate) fn plan_ranged_whole_decode_static(
     codec: Arc<dyn ArrayToBytesCodecTraits>,
     shape: &[NonZeroU64],
     target: TaskTarget<'static>,
@@ -251,6 +253,20 @@ fn plan_ranged_whole_decode_static(
                 .into_outcome())
         })),
     }
+}
+
+/// Returns `true` if a whole chunk of `chunk_shape` should be read via a ranged planned decode with
+/// `codecs` rather than a single full-object read, given the store's `read_hints`.
+pub(crate) fn should_ranged_whole_decode(
+    codecs: &CodecChainBound,
+    read_hints: ReadHints,
+    chunk_shape: &[NonZeroU64],
+) -> bool {
+    let Some(min_bytes) = read_hints.ranged_read_min_bytes else {
+        return false;
+    };
+    codecs.supports_ranged_whole_decode()
+        && zarrs_codec::plan::whole_chunk_hint(codecs, chunk_shape).compute_bytes >= min_bytes
 }
 
 /// Plan and drive a ranged synchronous whole-chunk decode.

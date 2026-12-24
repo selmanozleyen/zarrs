@@ -6,9 +6,9 @@ use super::byte_range::{ByteRange, ByteRangeIterator};
 use super::{
     MaybeBytes, MaybeSend, MaybeSync, OffsetBytesIterator, PartialReadMeta, PartialReadOptions,
     StorageError, StoreKey, StoreKeys, StoreKeysPrefixes, StorePrefix, StorePrefixes,
-    SyncBytesIterator, SyncMaybeBytesIterator,
+    SyncBytesIterator, SyncMaybeBytesIterator, TryRead,
 };
-use crate::{CowBytes, ReadHints, SyncMultipartWriter, WriteHints, WritePayload};
+use crate::{CowBytes, ReadHints, ReadIntoBuffers, SyncMultipartWriter, WriteHints, WritePayload};
 
 /// Readable storage traits.
 #[auto_impl(Arc)]
@@ -61,6 +61,87 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         Ok(self
             .get_partial_many(key, byte_ranges)?
             .map(|bytes| (bytes, PartialReadMeta::default())))
+    }
+
+    /// Retrieve partial bytes and their metadata as
+    /// [`get_partial_many_with_meta`](Self::get_partial_many_with_meta) does, but only if that
+    /// does not wait for data I/O: the bytes are in memory or the OS page cache.
+    ///
+    /// The read is all or nothing: returns [`TryRead::WouldBlock`], having read nothing, if any byte
+    /// range would wait, or if the store cannot tell for this read (e.g. a conditional read it
+    /// cannot serve). The iterator of a [`TryRead::Ready`] read does no I/O.
+    ///
+    /// The default implementation returns [`TryRead::Unsupported`]: the store never serves a read
+    /// without waiting.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] as [`get_partial_many_with_meta`](Self::get_partial_many_with_meta)
+    /// does.
+    fn try_get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: ByteRangeIterator<'a>,
+        options: &PartialReadOptions<'_>,
+    ) -> Result<TryRead<Option<(SyncBytesIterator<'a>, PartialReadMeta)>>, StorageError> {
+        let _ = (key, byte_ranges, options);
+        Ok(TryRead::Unsupported)
+    }
+
+    /// Read the [`remaining`](ReadIntoBuffers::remaining) bytes of the value at `key` from
+    /// `offset` straight into the unfilled part of `buffers`, in order, skipping their gaps, and
+    /// return the metadata of the read, which reports the total size of the value.
+    ///
+    /// Returns [`None`] if the key is not found. The reader may assume initialised only the bytes
+    /// of the buffers the read filled: on an error, or if the value ends first, some may not be.
+    ///
+    /// A store that implements this says so with [`reads_into`](Self::reads_into). The default
+    /// implementation returns [`StorageError::Unsupported`] without reading.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Unsupported`] if the store does not read into buffers (or not with
+    /// `options`, e.g. a conditional read), or another [`StorageError`] if the value ends before
+    /// the buffers are filled or there is an underlying storage error.
+    fn read_into(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        buffers: &mut ReadIntoBuffers<'_, '_>,
+        options: &PartialReadOptions<'_>,
+    ) -> Result<Option<PartialReadMeta>, StorageError> {
+        let _ = (key, offset, buffers, options);
+        Err(StorageError::Unsupported(
+            "reads into buffers are not supported by this store".to_string(),
+        ))
+    }
+
+    /// Returns `true` if [`read_into`](Self::read_into) and [`try_read_into`](Self::try_read_into)
+    /// read straight into the buffers, without a copy, and report the total size of the value.
+    ///
+    /// A reader may then read a value whose stored bytes are its decoded bytes straight into its
+    /// destination. A storage adapter returns the answer of the store it wraps only if it forwards
+    /// those methods. The default implementation returns `false`.
+    fn reads_into(&self) -> bool {
+        false
+    }
+
+    /// Read into `buffers` as [`read_into`](Self::read_into) does, but only if that does not wait
+    /// for data I/O, as [`try_get_partial_many`](Self::try_get_partial_many) does.
+    ///
+    /// Returns [`TryRead::WouldBlock`], with the buffers possibly partly filled, if the read would
+    /// wait (or the store cannot tell for this read). The default implementation returns
+    /// [`TryRead::Unsupported`] without reading.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] as [`read_into`](Self::read_into) does.
+    fn try_read_into(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        buffers: &mut ReadIntoBuffers<'_, '_>,
+        options: &PartialReadOptions<'_>,
+    ) -> Result<TryRead<Option<PartialReadMeta>>, StorageError> {
+        let _ = (key, offset, buffers, options);
+        Ok(TryRead::Unsupported)
     }
 
     /// Retrieve partial bytes from a single byte range for a store key.
