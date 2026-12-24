@@ -132,8 +132,18 @@ where
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct OffloadScope {
-    running: std::sync::Mutex<usize>,
+    state: std::sync::Mutex<OffloadScopeState>,
     finished: std::sync::Condvar,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct OffloadScopeState {
+    /// The steps that have not finished.
+    running: usize,
+    /// Set once the thread of the scope waits for `running` to reach 0; never cleared, as no step
+    /// starts after.
+    waiting: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -151,13 +161,13 @@ impl OffloadScope {
     fn enter_job() -> OffloadScopeJob {
         let scope = OFFLOAD_SCOPE.with_borrow(Clone::clone);
         if let Some(scope) = &scope {
-            *scope.lock() += 1;
+            scope.lock().running += 1;
         }
         OffloadScopeJob(scope)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, usize> {
-        self.running
+    fn lock(&self) -> std::sync::MutexGuard<'_, OffloadScopeState> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -167,8 +177,15 @@ impl OffloadScope {
 impl Drop for OffloadScopeJob {
     fn drop(&mut self) {
         if let Some(scope) = &self.0 {
-            *scope.lock() -= 1;
-            scope.finished.notify_all();
+            let mut state = scope.lock();
+            state.running -= 1;
+            // Only the thread of the scope waits on `finished`, for `running` to reach 0 once `f`
+            // has returned: wake it only if it waits already, as most steps finish before then
+            let wake = state.running == 0 && state.waiting;
+            drop(state);
+            if wake {
+                scope.finished.notify_all();
+            }
         }
     }
 }
@@ -187,14 +204,15 @@ pub(crate) fn with_offload_scope<R>(f: impl FnOnce() -> R) -> R {
     let outer = OFFLOAD_SCOPE.replace(Some(Arc::clone(&scope)));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     OFFLOAD_SCOPE.set(outer);
-    let mut running = scope.lock();
-    while *running > 0 {
-        running = scope
+    let mut state = scope.lock();
+    while state.running > 0 {
+        state.waiting = true;
+        state = scope
             .finished
-            .wait(running)
+            .wait(state)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
-    drop(running);
+    drop(state);
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
