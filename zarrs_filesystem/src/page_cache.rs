@@ -22,6 +22,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use zarrs_storage::read_into::Unfilled;
+use zarrs_storage::ReadIntoBuffers;
 
 /// `RWF_NOWAIT` of `linux/fs.h`, which the `libc` crate does not define for Linux.
 const RWF_NOWAIT: libc::c_int = 0x8;
@@ -236,6 +238,144 @@ impl PageCacheReads {
     }
 }
 
+impl PageCacheReads {
+    /// Read the remaining bytes of `buffers` from `fd` at `offset`, if they are in the page cache,
+    /// as [`read_at`](Self::read_at) does, with vectored reads.
+    ///
+    /// Returns `false`, with `buffers` possibly partly filled, if the read would wait.
+    pub(crate) fn read_vectored_at(
+        &self,
+        fd: RawFd,
+        buffers: &mut ReadIntoBuffers<'_, '_>,
+        offset: u64,
+    ) -> std::io::Result<bool> {
+        if buffers.is_full() {
+            return Ok(true);
+        }
+        let start = buffers.consumed();
+        let at = |buffers: &ReadIntoBuffers<'_, '_>| offset + (buffers.consumed() - start) as u64;
+        if self.0.load(Ordering::Relaxed) == NOWAIT {
+            let mut scratch = Vec::new();
+            while !buffers.is_full() {
+                // A read starts after the gap before it
+                if buffers.skip_gap().is_some() {
+                    continue;
+                }
+                let iovecs = iovecs(buffers, &mut scratch);
+                let length: usize = iovecs.iter().map(|iov| iov.iov_len).sum();
+                match preadv2_nowait(fd, &iovecs, at(buffers)) {
+                    Nowait::Read(read) => {
+                        // SAFETY: the read wrote `read` bytes at the start of the unfilled bytes
+                        unsafe { buffers.advance(read) };
+                        if read < length {
+                            // A short read stops at a page that is not cached (or, on Linux 5.9
+                            // and 5.10, may stop early): the rest would wait
+                            return Ok(false);
+                        }
+                    }
+                    Nowait::WouldBlock => return Ok(false),
+                    Nowait::Error(err) => return Err(err),
+                    Nowait::Refused => {
+                        self.0.store(CACHESTAT, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            if buffers.is_full() {
+                return Ok(true);
+            }
+        }
+        if self.0.load(Ordering::Relaxed) == CACHESTAT {
+            // Each run read, not the long gaps skipped between them
+            match cached_runs(fd, buffers, at(buffers)) {
+                Cachestat::All => return read_vectored(fd, buffers, at(buffers)).map(|()| true),
+                Cachestat::NotAll => return Ok(false),
+                Cachestat::Unsupported => self.0.store(NEITHER, Ordering::Relaxed),
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The most buffers of one vectored read (`IOV_MAX` on Linux).
+const MAX_IOVECS: usize = 1024;
+
+/// The `iovec`s of the first (at most [`MAX_IOVECS`]) unread parts of `buffers`, up to a gap longer
+/// than their [`max_read_gap`](ReadIntoBuffers::max_read_gap), the bytes of shorter gaps read into
+/// `scratch`, which is only ever written (by the kernel), never read.
+fn iovecs(buffers: &mut ReadIntoBuffers<'_, '_>, scratch: &mut Vec<u8>) -> Vec<libc::iovec> {
+    let max_read_gap = buffers.max_read_gap();
+    // SAFETY: the reads into these buffers write only initialised bytes
+    let parts: Vec<Unfilled<'_>> = unsafe { buffers.unfilled_mut() }
+        .take_while(|part| !matches!(part, Unfilled::Skip(n) if *n > max_read_gap))
+        .take(MAX_IOVECS)
+        .collect();
+    let skip = parts
+        .iter()
+        .map(|part| match part {
+            Unfilled::Skip(n) => *n,
+            Unfilled::Fill(_) => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    scratch.reserve(skip);
+    let scratch = scratch.as_mut_ptr();
+    parts
+        .into_iter()
+        .map(|part| match part {
+            Unfilled::Skip(n) => libc::iovec {
+                iov_base: scratch.cast(),
+                iov_len: n,
+            },
+            Unfilled::Fill(buffer) => libc::iovec {
+                iov_base: buffer.as_mut_ptr().cast(),
+                iov_len: buffer.len(),
+            },
+        })
+        .filter(|iov| iov.iov_len > 0)
+        .collect()
+}
+
+/// Read the remaining bytes of `buffers` from `fd` at `offset`, waiting for them.
+///
+/// Returns an [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof) error if the file ends first.
+pub(crate) fn read_vectored(
+    fd: RawFd,
+    buffers: &mut ReadIntoBuffers<'_, '_>,
+    offset: u64,
+) -> std::io::Result<()> {
+    let mut at = offset;
+    let mut scratch = Vec::new();
+    while !buffers.is_full() {
+        // A read starts after the gap before it
+        if let Some(gap) = buffers.skip_gap() {
+            at += gap as u64;
+            continue;
+        }
+        let iovecs = iovecs(buffers, &mut scratch);
+        let pos = libc::off64_t::try_from(at)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let count = libc::c_int::try_from(iovecs.len()).expect("at most IOV_MAX");
+        // SAFETY: each `iovec` is a writable buffer of `iov_len` bytes, which outlives the call
+        let read = unsafe { libc::preadv64(fd, iovecs.as_ptr(), count, pos) };
+        match usize::try_from(read) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                // SAFETY: the read wrote `read` bytes at the start of the unfilled bytes
+                unsafe { buffers.advance(read) };
+                at += read as u64;
+            }
+            Err(_) => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `preadv2` with `RWF_NOWAIT` of `iovecs` at `offset`.
 fn preadv2_nowait(fd: RawFd, iovecs: &[libc::iovec], offset: u64) -> Nowait {
     // x32 takes the offset in one register, which the call below does not pass
@@ -295,6 +435,36 @@ enum Cachestat {
     NotAll,
     /// The kernel has no `cachestat`.
     Unsupported,
+}
+
+/// Whether the runs of the unread `buffers` (read at `offset`) are all in the page cache: the
+/// buffers and the gaps between them, but not the gaps longer than their
+/// [`max_read_gap`](ReadIntoBuffers::max_read_gap), which are not read, nor the gap before the
+/// first.
+fn cached_runs(fd: RawFd, buffers: &ReadIntoBuffers<'_, '_>, offset: u64) -> Cachestat {
+    let max_read_gap = buffers.max_read_gap() as u64;
+    let (mut at, mut run) = (offset, None::<(u64, u64)>);
+    let mut runs = Vec::new();
+    for (gap, len) in buffers.unread_parts() {
+        let start = at + gap;
+        run = match run {
+            Some((run_start, _)) if gap <= max_read_gap => Some((run_start, start + len)),
+            Some(done) => {
+                runs.push(done);
+                Some((start, start + len))
+            }
+            None => Some((start, start + len)),
+        };
+        at = start + len;
+    }
+    runs.extend(run);
+    for (start, end) in runs.into_iter().filter(|(start, end)| end > start) {
+        match cached_pages(fd, start, end - start) {
+            Cachestat::All => {}
+            other => return other,
+        }
+    }
+    Cachestat::All
 }
 
 /// `struct cachestat_range` of `linux/mman.h`.
