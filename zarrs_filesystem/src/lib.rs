@@ -11,6 +11,8 @@ use bytes::BytesMut;
 use thiserror::Error;
 use walkdir::WalkDir;
 use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError};
+#[cfg(target_os = "linux")]
+use zarrs_storage::TryRead;
 use zarrs_storage::{
     Bytes, CowBytes, MaybeBytes, MultipartCapabilities, MultipartPatch, OffsetBytesIterator,
     PartialReadMeta, PartialReadOptions, ReadCoalescing, ReadHints, StorageError, StoreKey,
@@ -23,6 +25,8 @@ use zarrs_storage::{
 mod direct_io;
 mod flush;
 mod multipart;
+#[cfg(target_os = "linux")]
+mod page_cache;
 mod staging;
 use flush::FlushState;
 use lru::LruCache;
@@ -37,6 +41,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(target_os = "linux")]
 use direct_io::{MetadataExt, OpenOptionsExt, O_DIRECT};
+#[cfg(target_os = "linux")]
+use page_cache::{Open, PageCacheOpens, PageCacheReads};
 
 // // Register the store.
 // inventory::submit! {
@@ -280,6 +286,30 @@ impl FilesystemStoreOptions {
 pub(crate) struct CachedFile {
     file: RandomAccessFile,
     size: u64,
+    /// The descriptor of `file`, which it owns.
+    #[cfg(target_os = "linux")]
+    fd: std::os::fd::RawFd,
+    /// The reads of `file` that do not wait.
+    #[cfg(target_os = "linux")]
+    reads: PageCacheReads,
+}
+
+impl CachedFile {
+    fn new(file: std::fs::File) -> Result<Self, StorageError> {
+        #[cfg(target_os = "linux")]
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let file = RandomAccessFile::try_new(file)?;
+        let size = positioned_io::Size::size(&file)?
+            .ok_or_else(|| StorageError::Other("Could not determine file size".to_string()))?;
+        Ok(Self {
+            file,
+            size,
+            #[cfg(target_os = "linux")]
+            fd,
+            #[cfg(target_os = "linux")]
+            reads: PageCacheReads::new(),
+        })
+    }
 }
 
 pub(crate) type HandleCache = Mutex<LruCache<StoreKey, Arc<CachedFile>>>;
@@ -326,6 +356,9 @@ pub(crate) struct StoreInner {
     options: FilesystemStoreOptions,
     handle_cache: Option<HandleCache>,
     flush: FlushState,
+    /// The opens of files that do not wait.
+    #[cfg(target_os = "linux")]
+    opens: PageCacheOpens,
 }
 
 /// Alias for [`SyncFilesystemStore`].
@@ -361,10 +394,12 @@ impl SyncFilesystemStore {
             .map(|capacity| Mutex::new(LruCache::new(capacity)));
         Self {
             inner: Arc::new(StoreInner {
-                base_path,
                 options,
                 handle_cache,
                 flush,
+                #[cfg(target_os = "linux")]
+                opens: PageCacheOpens::new(&base_path),
+                base_path,
             }),
             sort: false,
         }
@@ -426,7 +461,7 @@ impl SyncFilesystemStore {
             }
         }
 
-        let file = match RandomAccessFile::open(self.key_to_fspath(key)) {
+        let file = match std::fs::File::open(self.key_to_fspath(key)) {
             Ok(file) => file,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::NotFound {
@@ -435,14 +470,41 @@ impl SyncFilesystemStore {
                 return Err(err.into());
             }
         };
-        let size = positioned_io::Size::size(&file)?
-            .ok_or_else(|| StorageError::Other("Could not determine file size".to_string()))?;
-        let handle = Arc::new(CachedFile { file, size });
+        let handle = Arc::new(CachedFile::new(file)?);
 
         if let Some(cache) = &self.inner.handle_cache {
             cache.lock().unwrap().put(key.clone(), handle.clone());
         }
         Ok(Some(handle))
+    }
+
+    /// The handle of `key`, cached or opened if that does not wait; [`None`] if the file does not
+    /// exist.
+    #[cfg(target_os = "linux")]
+    fn try_open(&self, key: &StoreKey) -> Result<TryRead<Option<Arc<CachedFile>>>, StorageError> {
+        if let Some(cache) = &self.inner.handle_cache {
+            if let Some(handle) = cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+            {
+                return Ok(TryRead::Ready(Some(handle.clone())));
+            }
+        }
+        let path = key.as_str().strip_prefix('/').unwrap_or(key.as_str());
+        let file = match self.inner.opens.open(path) {
+            Open::File(file) => file,
+            Open::Missing => return Ok(TryRead::Ready(None)),
+            Open::WouldBlock => return Ok(TryRead::WouldBlock),
+        };
+        let handle = Arc::new(CachedFile::new(file)?);
+        if let Some(cache) = &self.inner.handle_cache {
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .put(key.clone(), handle.clone());
+        }
+        Ok(TryRead::Ready(Some(handle)))
     }
 
     /// Invalidate the cached file handle for `key`, if any.
@@ -687,6 +749,27 @@ fn read_range(
     file_size: u64,
     byte_range: ByteRange,
 ) -> Result<Bytes, StorageError> {
+    let read = read_range_with(file_size, byte_range, |buffer, offset| {
+        // SAFETY: We're reading into uninitialised memory, which is safe because
+        // read_exact_at will fill all bytes or return an error
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len())
+        };
+        file.read_exact_at(offset, slice)?;
+        Ok(true)
+    })?;
+    Ok(read.expect("a read that waits is served"))
+}
+
+/// Read `byte_range` of a file of `file_size` bytes with `read_at`.
+///
+/// `read_at` fills all of a buffer from an offset and returns `true`, or returns `false` for a read
+/// that would wait, which is returned as [`None`].
+fn read_range_with(
+    file_size: u64,
+    byte_range: ByteRange,
+    read_at: impl FnOnce(&mut [std::mem::MaybeUninit<u8>], u64) -> Result<bool, StorageError>,
+) -> Result<Option<Bytes>, StorageError> {
     let range = byte_range
         .checked_range(file_size)
         .ok_or_else(|| StorageError::from(InvalidByteRangeError::new(byte_range, file_size)))?;
@@ -695,16 +778,14 @@ fn read_range(
 
     // Read at position
     let mut buffer = Vec::with_capacity(length);
-    let spare = buffer.spare_capacity_mut();
-    // SAFETY: We're reading into uninitialised memory, which is safe because
-    // read_exact_at will fill all bytes or return an error
-    let slice = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), length) };
-    file.read_exact_at(offset, slice)?;
-    // SAFETY: read_exact_at succeeded, so all bytes are now initialised
+    if !read_at(&mut buffer.spare_capacity_mut()[..length], offset)? {
+        return Ok(None);
+    }
+    // SAFETY: read_at filled all bytes
     unsafe {
         buffer.set_len(length);
     }
-    Ok(Bytes::from(buffer))
+    Ok(Some(Bytes::from(buffer)))
 }
 
 impl SyncReadableStorageTraits for SyncFilesystemStore {
@@ -758,6 +839,50 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
             Box::new(out.into_iter()),
             PartialReadMeta::default().with_total_size(Some(file_size)),
         )))
+    }
+
+    /// Serves reads of data in the page cache on Linux, without [direct I/O](FilesystemStoreOptions::direct_io).
+    ///
+    /// The file is one kept open by the [file handle cache](FilesystemStoreOptions::file_handle_cache_size),
+    /// or, if the store's root exists when the store is created and is on a local file system, one
+    /// under it on that file system whose path is in the kernel's lookup cache. A read of another
+    /// would wait, as opening it may (e.g. a metadata server round trip on a network file system).
+    #[cfg(target_os = "linux")]
+    fn try_get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: ByteRangeIterator<'a>,
+        options: &PartialReadOptions<'_>,
+    ) -> Result<TryRead<Option<(SyncBytesIterator<'a>, PartialReadMeta)>>, StorageError> {
+        // Every read of a file not yet open would wait, if no file is kept open
+        if self.inner.options.direct_io
+            || (self.inner.handle_cache.is_none() && !self.inner.opens.opens())
+        {
+            return Ok(TryRead::Unsupported);
+        }
+        if options.if_match.is_some() {
+            return Ok(TryRead::WouldBlock);
+        }
+        let handle = match self.try_open(key)? {
+            TryRead::Ready(Some(handle)) => handle,
+            TryRead::Ready(None) => return Ok(TryRead::Ready(None)),
+            _ => return Ok(TryRead::WouldBlock),
+        };
+        let mut out = Vec::new();
+        for byte_range in byte_ranges {
+            let read = read_range_with(handle.size, byte_range, |buffer, offset| {
+                Ok(handle.reads.read_at(handle.fd, buffer, offset)?)
+            });
+            match read {
+                Ok(Some(bytes)) => out.push(Ok(bytes)),
+                Ok(None) => return Ok(TryRead::WouldBlock),
+                Err(err) => out.push(Err(err)),
+            }
+        }
+        Ok(TryRead::Ready(Some((
+            Box::new(out.into_iter()),
+            PartialReadMeta::default().with_total_size(Some(handle.size)),
+        ))))
     }
 
     fn get_partial(

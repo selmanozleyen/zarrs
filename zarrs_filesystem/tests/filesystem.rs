@@ -320,6 +320,92 @@ fn filesystem_handle_cache() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Whether `path` is on ext4, XFS or Btrfs, where a read of data in the page cache is served.
+fn on_local_disk(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `path` is a C string and `stat` has room for a `statfs`
+        if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `statfs` succeeded
+        #[allow(clippy::cast_sign_loss)]
+        let file_system = unsafe { stat.assume_init() }.f_type as u32;
+        [0xEF53, 0x5846_5342, 0x9123_683E].contains(&file_system)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// A read that does not wait is served from a file whose bytes are in the page cache, on Linux:
+/// one kept open, or one on a local file system.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn filesystem_try_reads() -> Result<(), Box<dyn Error>> {
+    use zarrs_storage::byte_range::ByteRange;
+    use zarrs_storage::{PartialReadOptions, TryRead};
+
+    for (cache_size, direct_io) in [(0, false), (16, false), (16, true)] {
+        let (path, store) = store_with(|o| {
+            o.file_handle_cache_size(cache_size)
+                .direct_io(direct_io && cfg!(target_os = "linux"))
+        })?;
+        let key: StoreKey = "a/b".try_into()?;
+        let data: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+        store.set(&key, Bytes::from(data.clone()).into())?;
+        // `None`: not served; `Some(None)`: missing
+        let try_read = |key: &StoreKey, ranges: Vec<ByteRange>| match store.try_get_partial_many(
+            key,
+            Box::new(ranges.into_iter()),
+            &PartialReadOptions::default(),
+        )? {
+            TryRead::Ready(Some((values, meta))) => {
+                assert_eq!(meta.total_size, Some(20_000));
+                Ok::<_, zarrs_storage::StorageError>(Some(Some(values.collect::<Vec<_>>())))
+            }
+            TryRead::Ready(None) => Ok(Some(None)),
+            TryRead::Unsupported => {
+                assert!(!cfg!(target_os = "linux") || direct_io);
+                Ok(None)
+            }
+            _ => Ok(None),
+        };
+        // Read the file, so its bytes are in the page cache and, with a cache, it is open, and
+        // look up a missing file, so the lookup cache knows it is missing
+        assert_eq!(store.get(&key)?.unwrap(), data);
+        assert!(!path.path().join("a/missing").exists());
+        let served = cfg!(target_os = "linux") && !direct_io && on_local_disk(path.path());
+        let values = try_read(
+            &key,
+            vec![
+                ByteRange::FromStart(10, Some(5000)),
+                ByteRange::Suffix(7),
+                ByteRange::FromStart(20_000, Some(0)),
+                ByteRange::FromStart(19_999, Some(2)),
+            ],
+        )?;
+        assert!(values.is_some() || !served);
+        if let Some(values) = values {
+            let values = values.expect("the key exists");
+            assert_eq!(values[0].as_ref().unwrap(), &data[10..5010]);
+            assert_eq!(values[1].as_ref().unwrap(), &data[20_000 - 7..]);
+            assert!(values[2].as_ref().unwrap().is_empty());
+            // A range past the end is an error of its own, as for any read
+            assert!(values[3].is_err());
+        }
+        let missing: StoreKey = "a/missing".try_into()?;
+        let missing = try_read(&missing, vec![ByteRange::FromStart(0, Some(1))])?;
+        assert!(matches!(missing, Some(None)) || (!served && missing.is_none()));
+    }
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn filesystem_handle_cache_invalidation() -> Result<(), Box<dyn Error>> {
