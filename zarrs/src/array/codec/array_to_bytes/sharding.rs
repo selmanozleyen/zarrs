@@ -204,6 +204,67 @@ fn compute_index_encoded_size(
     }
 }
 
+/// The encoded size of the index of a shard of `chunks_per_shard` encoded with `codec`.
+pub(crate) fn index_encoded_size(
+    codec: &ShardingCodecBound,
+    chunks_per_shard: &[NonZeroU64],
+) -> Result<u64, CodecError> {
+    compute_index_encoded_size(&codec.index_codecs, &sharding_index_shape(chunks_per_shard))
+}
+
+/// Decode and validate the `encoded_index` of a shard of `chunks_per_shard` encoded with `codec`:
+/// the offset and size of each of its subchunks in C order, `u64::MAX` for both if missing.
+pub(crate) fn decode_index_of(
+    codec: &ShardingCodecBound,
+    encoded_index: &[u8],
+    chunks_per_shard: &[NonZeroU64],
+    options: &CodecOptions,
+) -> Result<Vec<u64>, CodecError> {
+    decode_shard_index(
+        encoded_index,
+        &sharding_index_shape(chunks_per_shard),
+        &codec.index_codecs,
+        codec.index_location,
+        options,
+        &ComputeResources::default(),
+    )
+}
+
+/// The decoded index of a shard that `prepared` keeps, if it is a prepared decoder of a stored
+/// shard: the offset and size of each subchunk in C order, `u64::MAX` for both if missing.
+pub(crate) fn prepared_shard_index(
+    prepared: &dyn zarrs_codec::plan::PreparedDecoder,
+) -> Option<&[u64]> {
+    prepared
+        .as_any()?
+        .downcast_ref::<sharding_planner::ShardDecoder>()?
+        .shard_index
+        .as_deref()
+}
+
+/// A prepared decoder of a stored shard of `shape` encoded with `codec` whose decoded index is
+/// `index`, as one prepared from the shard.
+pub(crate) fn prepared_shard(
+    codec: &ShardingCodecBound,
+    shape: &[NonZeroU64],
+    index: Vec<u64>,
+) -> Result<Arc<dyn zarrs_codec::plan::PreparedDecoder>, CodecError> {
+    let chunks_per_shard: Vec<NonZeroU64> = std::iter::zip(shape, &codec.subchunk_shape)
+        .map(|(shard, subchunk)| {
+            NonZeroU64::new(shard.get() / subchunk.get())
+                .ok_or_else(|| CodecError::Other("a subchunk larger than its shard".into()))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Arc::new(sharding_planner::ShardDecoder {
+        codec: Arc::new(codec.clone()),
+        source: zarrs_codec::plan::ByteSource::external(),
+        shape: shape.into(),
+        subchunk_grid: subchunk_grid(shape, &codec.subchunk_shape)?,
+        index_encoded_size: index_encoded_size(codec, &chunks_per_shard)?,
+        shard_index: Some(index),
+    }))
+}
+
 /// Decode and validate a shard index.
 ///
 /// Returns an error if a subchunk span overflows or overlaps the shard index at the start of the shard.

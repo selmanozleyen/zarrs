@@ -75,7 +75,9 @@ struct PoolState {
 /// Lazily spawned thread pool dedicated strictly to blocking storage I/O calls.
 ///
 /// Worker threads never run nested `IoPool` scopes and never wait on Rayon work (Rayon never waits
-/// on a worker). This prevents pool starvation or lock-order deadlocks.
+/// on a worker). A chunk reader may wait for a request permit, which requests give back as they
+/// finish, waiting for nothing but their store. This prevents pool starvation or lock-order
+/// deadlocks.
 pub(super) struct IoPool {
     id: usize,
     max_threads: usize,
