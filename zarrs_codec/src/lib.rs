@@ -9,6 +9,7 @@
 
 mod codec_chain;
 mod codec_specific_options;
+mod kept_buffer;
 mod options;
 pub mod plan;
 mod resources;

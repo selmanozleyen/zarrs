@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `BytesDecodeInput` and `BytesDecodeSource` for single-use deferred decoding into array targets
 - Add `ArrayBytesFixedDisjointView::copy_from_slice_with` to transform each region of a view once it is copied
 - Add per-operation `Resources` and `ComputeResources`
+- Add `ComputeResources::{kept_decode_buffer_limit,set_kept_decode_buffer_limit,with_kept_decode_buffer_limit}` (`0`, the default, keeps none): a read that decodes a chunk's stored bytes before reading its elements from them (a read of part of a chunk, a read of a chunk behind an outer checksum, or a prepared partial decoder) with a bytes-to-bytes codec that decodes into buffers decodes them into a buffer that a thread kept from such a read of a chunk of the same decoded size, if that size is fixed and at most the limit; the thread that drops the decoded value keeps its buffer, one per thread
 - Add `UnboundArrayTo{Array,Bytes}CodecTraits`, the codecs held by `Codec::ArrayTo{Array,Bytes}`
   - `with_context` binds a codec to a data type, fill value, and `CodecSpecificOptions`, and codecs must bind any nested codecs with the same options
   - The fill value is `None` if it is undefined (e.g. in the `data_codecs` of an `optional` codec with a `null` fill value), and codecs whose encoded representation depends on the fill value must reject it
@@ -49,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement `From<CowBytes>` for `ArrayBytes`
 
 ### Changed
+- A read that decodes a chunk's stored bytes before reading its elements from them (see `ComputeResources::kept_decode_buffer_limit`) and finds they decode to another length than their fixed decoded size is an error, as a whole-chunk read already is
 - **Breaking**: Async codec and partial codec traits are `?Send` only on single-threaded wasm targets, rather than on every `wasm32` target
   - Implement them with `#[maybe_send_sync::async_trait]`, from a direct `maybe_send_sync` dependency with the `async_trait` feature
   - Replace the `async-trait` dependency with `maybe_send_sync`
