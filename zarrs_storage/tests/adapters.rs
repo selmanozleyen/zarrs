@@ -181,6 +181,7 @@ fn adapter_collection_errors_empty_and_missing() {
 #[test]
 fn adapters_forward_flush() {
     use std::sync::Mutex;
+    use zarrs_storage::storage_adapter::coalescing::CoalescingStorageAdapter;
     use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
     use zarrs_storage::{
         AsyncWritableStorageTraits, CowBytes, OffsetBytesIterator, StorageHandle, StorePrefix,
@@ -268,6 +269,13 @@ fn adapters_forward_flush() {
         .unwrap();
     assert_eq!(inner.take(), 1);
 
+    let coalescing = CoalescingStorageAdapter::new(inner.clone());
+    SyncWritableStorageTraits::flush(&coalescing).unwrap();
+    assert_eq!(inner.take(), 1);
+    rt.block_on(AsyncWritableStorageTraits::flush(&coalescing))
+        .unwrap();
+    assert_eq!(inner.take(), 1);
+
     let log = Arc::new(Mutex::new(Vec::<u8>::new()));
     let usage = UsageLogStorageAdapter::new(inner.clone(), log.clone(), String::new);
     SyncWritableStorageTraits::flush(&usage).unwrap();
@@ -292,6 +300,7 @@ fn adapters_report_size_on_partial_read() -> Result<(), Box<dyn Error>> {
     use futures::TryStreamExt;
     use std::sync::Mutex;
     use zarrs_storage::byte_range::ByteRange;
+    use zarrs_storage::storage_adapter::coalescing::CoalescingStorageAdapter;
     use zarrs_storage::storage_adapter::deferred_write::DeferredWriteStorageAdapter;
     use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
     use zarrs_storage::{AsyncWritableStorageTraits, StorageHandle, SyncWritableStorageTraits};
@@ -332,6 +341,10 @@ fn adapters_report_size_on_partial_read() -> Result<(), Box<dyn Error>> {
     check_sync(&metrics, 4);
     check_async(&metrics, 4);
     assert_eq!(metrics.size_queries(), 0);
+
+    let coalescing = CoalescingStorageAdapter::new(store.clone());
+    check_sync(&coalescing, 4);
+    check_async(&coalescing, 4);
 
     let log = Arc::new(Mutex::new(Vec::<u8>::new()));
     let usage = UsageLogStorageAdapter::new(store.clone(), log, String::new);
