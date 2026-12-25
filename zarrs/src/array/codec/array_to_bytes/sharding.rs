@@ -676,6 +676,48 @@ impl SubchunkBoxes {
     }
 }
 
+/// How the sharding partial decoders read an indexer of a shard that is not an array subset.
+enum IndexerPath<'a> {
+    /// Box by box: a box list (see [`Indexer::as_array_subsets`]).
+    Boxes(Vec<&'a dyn ArraySubsetTraits>),
+    /// Element by element, at these points: a box list whose boxes are all single elements.
+    Points(Vec<ArrayIndices>),
+    /// Element by element.
+    Elements,
+}
+
+impl<'a> IndexerPath<'a> {
+    /// The path for `indexer`, of a shard with `shard_shape`.
+    ///
+    /// A box list whose boxes are all single elements is a list of points, and the element path
+    /// places points without a target per box. Its boxes are checked as [`BoxGroups::new`] checks
+    /// them, as the boxes of a custom indexer are not trusted.
+    ///
+    /// # Errors
+    /// Returns an error if such a box list has a box out of bounds of the shard, or does not have
+    /// `indexer.len()` elements.
+    fn new(indexer: &'a dyn Indexer, shard_shape: &[u64]) -> Result<Self, CodecError> {
+        let Some(boxes) = indexer.as_array_subsets() else {
+            return Ok(Self::Elements);
+        };
+        if boxes.iter().any(|subset| subset.num_elements() != 1) {
+            return Ok(Self::Boxes(boxes));
+        }
+        let len = boxes.len() as u64;
+        if len != indexer.len() {
+            return Err(InvalidNumberOfElementsError::new(len, indexer.len()).into());
+        }
+        boxes
+            .iter()
+            .map(|subset| {
+                subset.validate(shard_shape)?;
+                Ok(subset.start().iter().copied().collect())
+            })
+            .collect::<Result<_, CodecError>>()
+            .map(Self::Points)
+    }
+}
+
 /// A box list indexer of a shard, grouped by subchunk.
 struct BoxGroups {
     boxes: Vec<BoxOutput>,

@@ -108,20 +108,29 @@ pub(crate) async fn partial_decode<T: AsyncBytesPartialDecoderTraits + ?Sized + 
         .fill_value()
         .ok_or(CodecError::UndefinedFillValue)?;
     let Some(subset) = indexer.as_array_subset() else {
-        if let Some(boxes) = indexer.as_array_subsets() {
-            return partial_decode_boxes(
-                input_handle,
-                subchunk_grid,
-                subchunk_shape,
-                inner_codecs,
-                shard_index,
-                &boxes,
-                indexer.len(),
-                options,
-                resources,
-            )
-            .await;
-        }
+        let points;
+        let indexer: &dyn crate::array::Indexer =
+            match super::IndexerPath::new(indexer, subchunk_grid.array_shape())? {
+                super::IndexerPath::Boxes(boxes) => {
+                    return partial_decode_boxes(
+                        input_handle,
+                        subchunk_grid,
+                        subchunk_shape,
+                        inner_codecs,
+                        shard_index,
+                        &boxes,
+                        indexer.len(),
+                        options,
+                        resources,
+                    )
+                    .await;
+                }
+                super::IndexerPath::Points(indices) => {
+                    points = indices;
+                    &points
+                }
+                super::IndexerPath::Elements => indexer,
+            };
         return partial_decode_indexer(
             input_handle,
             subchunk_grid,
@@ -286,26 +295,42 @@ unsafe impl<T: AsyncBytesPartialDecoderTraits + ?Sized + 'static>
             }
             (true, None, output_target) => {
                 indexer.validate(self.subchunk_grid.array_shape())?;
-                if let Some(boxes) = indexer.as_array_subsets() {
-                    let boxes = super::BoxGroups::new(&self.subchunk_grid, &boxes, indexer.len())?;
-                    return if let Some(mut target) = output_target.reshaped(&[indexer.len()]) {
-                        partial_decode_fixed_boxes_into(
-                            &self.input_handle,
-                            &self.subchunk_shape,
-                            &self.inner_codecs,
-                            self.shard_index.as_deref(),
-                            &boxes,
-                            options,
-                            resources,
-                            &mut target,
-                        )
-                        .await
-                    } else {
-                        let decoded_value =
-                            self.partial_decode(indexer, options, resources).await?;
-                        decode_into_array_bytes_target(data_type, &decoded_value, output_target)
+                let points;
+                let indexer: &dyn crate::array::Indexer =
+                    match super::IndexerPath::new(indexer, self.subchunk_grid.array_shape())? {
+                        super::IndexerPath::Boxes(boxes) => {
+                            let boxes =
+                                super::BoxGroups::new(&self.subchunk_grid, &boxes, indexer.len())?;
+                            return if let Some(mut target) =
+                                output_target.reshaped(&[indexer.len()])
+                            {
+                                partial_decode_fixed_boxes_into(
+                                    &self.input_handle,
+                                    &self.subchunk_shape,
+                                    &self.inner_codecs,
+                                    self.shard_index.as_deref(),
+                                    &boxes,
+                                    options,
+                                    resources,
+                                    &mut target,
+                                )
+                                .await
+                            } else {
+                                let decoded_value =
+                                    self.partial_decode(indexer, options, resources).await?;
+                                decode_into_array_bytes_target(
+                                    data_type,
+                                    &decoded_value,
+                                    output_target,
+                                )
+                            };
+                        }
+                        super::IndexerPath::Points(indices) => {
+                            points = indices;
+                            &points
+                        }
+                        super::IndexerPath::Elements => indexer,
                     };
-                }
                 partial_decode_fixed_indexer_into(
                     &self.input_handle,
                     &self.subchunk_grid,

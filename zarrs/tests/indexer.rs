@@ -489,6 +489,52 @@ async fn async_indexer_array_subsets_fixed() {
     }
 }
 
+/// A box list of single elements is a list of points, which the sharding codec reads as points.
+#[tokio::test]
+async fn async_indexer_single_element_boxes_fixed() {
+    let shape: ChunkShape = vec![
+        NonZeroU64::new(1).unwrap(),
+        NonZeroU64::new(4).unwrap(),
+        NonZeroU64::new(4).unwrap(),
+    ];
+    // Out of order, across subchunks, and with a repeat
+    let indexer = [
+        ArraySubset::new_with_ranges(&[0..1, 1..2, 2..3]),
+        ArraySubset::new_with_ranges(&[0..1, 3..4, 3..4]),
+        ArraySubset::new_with_ranges(&[0..1, 0..1, 0..1]),
+        ArraySubset::new_with_ranges(&[0..1, 1..2, 2..3]),
+    ];
+    let elements: Vec<f32> = (0..shape.num_elements_usize())
+        .map(|i| i as f32)
+        .collect_vec();
+    let expected = vec![6.0, 15.0, 0.0, 6.0];
+    let codec: Arc<dyn UnboundArrayToBytesCodecTraits> = ShardingCodecBuilder::new(
+        vec![
+            NonZeroU64::new(1).unwrap(),
+            NonZeroU64::new(2).unwrap(),
+            NonZeroU64::new(2).unwrap(),
+        ],
+        &data_type::float32(),
+    )
+    .build_arc();
+    assert_eq!(
+        indexer_partial_decode_impl(&codec, &shape, &indexer, &data_type::float32(), &elements),
+        expected
+    );
+    #[cfg(feature = "async")]
+    assert_eq!(
+        indexer_partial_decode_impl_async(
+            &codec,
+            &shape,
+            &indexer,
+            &data_type::float32(),
+            &elements
+        )
+        .await,
+        expected
+    );
+}
+
 #[cfg(feature = "async")]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
