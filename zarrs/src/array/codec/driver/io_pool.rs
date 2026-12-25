@@ -7,9 +7,9 @@
 //! threads. Fast stores (below [`Resources::sync_io_pool_threshold`]) remain inline with zero
 //! background threads spawned.
 //!
-//! Synchronous multi-chunk array reads use the same pool: their chunks run inline under a
-//! [`ChunkIoProbe`] until a chunk fetch is found to be slow, and the rest run with
-//! [`drive_chunks_on_pool`].
+//! Synchronous multi-chunk array reads without the `async` feature use the same pool: their
+//! chunks run inline under a [`ChunkIoProbe`] until a chunk fetch is found to be slow, and the rest
+//! run with [`drive_chunks_on_pool`]. With it, they read through `retrieve_chunks_into`.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -74,8 +74,10 @@ struct PoolState {
 
 /// Lazily spawned thread pool dedicated strictly to blocking storage I/O calls.
 ///
-/// Worker threads never invoke Rayon or nested `IoPool` scopes, preventing pool starvation or
-/// lock-order deadlocks.
+/// Worker threads never run nested `IoPool` scopes and never wait on Rayon work (Rayon never waits
+/// on a worker). A chunk reader may wait for a request permit, which requests give back as they
+/// finish, waiting for nothing but their store. This prevents pool starvation or lock-order
+/// deadlocks.
 pub(super) struct IoPool {
     id: usize,
     max_threads: usize,
@@ -107,6 +109,12 @@ impl IoPool {
     pub(super) fn global() -> &'static Self {
         static GLOBAL: OnceLock<IoPool> = OnceLock::new();
         GLOBAL.get_or_init(|| Self::new(MAX_GLOBAL_IO_THREADS))
+    }
+
+    /// Returns `true` if the current thread is a worker of this pool.
+    #[cfg(feature = "async")]
+    pub(super) fn is_current(&self) -> bool {
+        CURRENT_POOL_ID.get() == self.id
     }
 
     /// Returns `true` if the current thread is a worker of any [`IoPool`].
@@ -167,7 +175,10 @@ impl IoPool {
     fn enqueue(&self, job: Job) {
         let mut state = lock(&self.inner.0);
         state.queue.push_back(job);
-        let need_spawn = state.idle == 0 && state.threads < self.max_threads && !state.shutdown;
+        // A worker counts as idle until it wakes and takes a job, so compare against the queue:
+        // a burst of jobs onto fewer idle workers spawns workers for the rest.
+        let need_spawn =
+            state.queue.len() > state.idle && state.threads < self.max_threads && !state.shutdown;
         if need_spawn {
             state.threads += 1;
             let idx = state.threads - 1;
@@ -189,8 +200,24 @@ impl IoPool {
                 }
             }
         } else {
-            self.inner.1.notify_one();
+            // Wake an idle worker once the lock is free, so it does not wake only to wait for the
+            // lock. A worker that is not idle looks at the queue before it waits.
+            let wake = state.idle > 0;
+            drop(state);
+            if wake {
+                self.inner.1.notify_one();
+            }
         }
+    }
+
+    /// Run `job` on the pool, without waiting for it.
+    ///
+    /// A panic of `job` is caught, so the worker that runs it carries on.
+    #[cfg(feature = "async")]
+    pub(super) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        self.enqueue(Box::new(move || {
+            let _ = catch_unwind(AssertUnwindSafe(job));
+        }));
     }
 
     /// Execute `f` within a scoped borrow window whose spawned jobs are guaranteed to complete
@@ -237,14 +264,22 @@ impl Drop for IoPool {
 
 #[derive(Default)]
 struct ScopeState {
-    pending: Mutex<usize>,
+    pending: Mutex<Pending>,
     completed: Condvar,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
+/// The jobs of a scope that have not finished.
+#[derive(Default)]
+struct Pending {
+    jobs: usize,
+    /// Set once the thread of the scope waits for the jobs; never cleared, as no job starts after.
+    waiting: bool,
+}
+
 impl ScopeState {
     fn start(&self) {
-        *lock(&self.pending) += 1;
+        lock(&self.pending).jobs += 1;
     }
 
     fn finish(&self, panic: Option<Box<dyn Any + Send>>) {
@@ -255,15 +290,19 @@ impl ScopeState {
             }
         }
         let mut pending = lock(&self.pending);
-        *pending -= 1;
-        if *pending == 0 {
+        pending.jobs -= 1;
+        // Wake the thread of the scope, once the lock is free, only if it waits for this last job
+        let wake = pending.jobs == 0 && pending.waiting;
+        drop(pending);
+        if wake {
             self.completed.notify_all();
         }
     }
 
     fn wait(&self) {
         let mut pending = lock(&self.pending);
-        while *pending > 0 {
+        while pending.jobs > 0 {
+            pending.waiting = true;
             pending = self
                 .completed
                 .wait(pending)
@@ -321,7 +360,7 @@ impl<'scope, 'env: 'scope> IoScope<'scope, 'env> {
             }));
             guard.finish(res.err());
         });
-        // SAFETY: `IoPool::scope` waits until `state.pending == 0` (even when `f` or any job
+        // SAFETY: `IoPool::scope` waits until `state.pending.jobs == 0` (even when `f` or any job
         // panics) before returning, guaranteeing every job has completed and been dropped before
         // `'scope` ends.
         let erased: Job =
@@ -802,8 +841,8 @@ where
                         } else {
                             (Some(fetch(job)), permit)
                         };
-                        let mut q = lock(&events_ref.0);
-                        q.push_back(CompletedFetch {
+                        // The guard is a temporary: the lock is free before the notify
+                        lock(&events_ref.0).push_back(CompletedFetch {
                             work_idx,
                             result,
                             permit,
@@ -1249,6 +1288,39 @@ impl<'r, 'a, H: SyncBytesPartialDecoderTraits + ?Sized> UnitRunner<'r, 'a, H> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    /// A burst of jobs onto idle workers that have not woken yet still runs every job at once.
+    #[test]
+    fn io_pool_spawns_for_a_burst_onto_idle_workers() {
+        let pool = IoPool::new(8);
+        // Leave two idle workers
+        pool.scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {});
+            }
+        });
+        // Each job waits for all 8 to be running at once, or gives up after a while
+        let running = (Mutex::new(0usize), Condvar::new());
+        let all_ran_at_once = AtomicBool::new(true);
+        pool.scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut count = lock(&running.0);
+                    *count += 1;
+                    running.1.notify_all();
+                    let (count, timeout) = running
+                        .1
+                        .wait_timeout_while(count, Duration::from_secs(10), |count| *count < 8)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if timeout.timed_out() {
+                        all_ran_at_once.store(false, Ordering::SeqCst);
+                    }
+                    drop(count);
+                });
+            }
+        });
+        assert!(all_ran_at_once.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn io_pool_runs_more_concurrent_jobs_than_compute_threads() {

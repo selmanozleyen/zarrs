@@ -40,6 +40,14 @@ pub trait PreparedDecoder: core::fmt::Debug + MaybeSend + MaybeSync {
     /// Return the approximate number of bytes retained in memory by this prepared decoder.
     fn size_held(&self) -> usize;
 
+    /// Return this prepared decoder as [`Any`](core::any::Any), for the codec that prepared it to
+    /// recognise it, if it allows that.
+    ///
+    /// The default implementation returns `None`.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        None
+    }
+
     /// Returns `true` if [`plan_decode`](Self::plan_decode) may still issue reads against an
     /// external byte source.
     ///

@@ -7,12 +7,14 @@ use futures::{StreamExt, TryStreamExt};
 use inherent::inherent;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::iter::ParallelIterator;
+#[cfg(feature = "async")]
+use zarrs_codec::ArrayToBytesCodecTraits;
 use zarrs_codec::plan::{ByteSource, TaskValue, plan_retrieve_encoded_subchunk};
 #[cfg(feature = "async")]
 use zarrs_codec::plan::{OwnedFixedTarget, OwnedOutput, PlanIndexer};
 use zarrs_codec::{
-    ArrayBytesTarget, ArrayToBytesCodecTraits, CodecError, CowBytes, EncodedSubchunk,
-    InvalidNumberOfElementsError, copy_fill_value_into,
+    ArrayBytesTarget, CodecError, CowBytes, EncodedSubchunk, InvalidNumberOfElementsError,
+    copy_fill_value_into,
 };
 use zarrs_storage::{Bytes, MaybeSend, MaybeSync, ReadHints, StorageError, StoreKey};
 
@@ -20,8 +22,12 @@ use super::super::ArrayIndices;
 use super::super::array_bytes_internal::{FixedDecodeBuffers, merge_chunks};
 use super::super::concurrency::ChunkConcurrency;
 #[cfg(feature = "async")]
+use super::super::unravel_index;
+use super::array_read_ops_common::RetrieveInto;
+#[cfg(not(feature = "async"))]
+use super::array_read_ops_common::retrieve_multi_chunk_fixed_into;
+#[cfg(feature = "async")]
 use super::array_read_ops_common::{AsyncRetrieveInto, async_retrieve_multi_chunk_fixed_into};
-use super::array_read_ops_common::{RetrieveInto, retrieve_multi_chunk_fixed_into};
 use super::{
     Array, ArrayError, ArraySubsetTraits, ChunkGrid, CodecOptions, FromArrayBytes, Indexer,
     SyncArrayReadOps, SyncReadableStorageTraits, recommended_codec_concurrency,
@@ -34,6 +40,8 @@ use crate::array::ElementOrder;
 #[cfg(feature = "async")]
 use crate::array::codec::AsyncArrayPartialDecoderTraits;
 use crate::array::codec::driver::{ChunkIoProbe, ChunkIoSample, ChunkWork, drive_chunks_on_pool};
+#[cfg(feature = "async")]
+use crate::array::codec::driver::{ChunkRead, retrieve_chunks_with};
 use crate::array::codec::planned_partial_decoder::{
     NoExternalHandle, PlannedArrayPartialDecoder, RangedWholeIfExists,
     plan_and_drive_decode_into_sync, plan_and_drive_decode_sync,
@@ -1428,10 +1436,54 @@ fn lock_deferred(deferred: &Mutex<Vec<ArrayIndices>>) -> MutexGuard<'_, Vec<Arra
 }
 
 impl<TStorage: ?Sized + SyncReadableStorageTraits + 'static> Array<TStorage> {
+    /// Retrieve `array_subset`, which spans `chunks`, into `output_target` with fixed-length data,
+    /// through [`retrieve_chunks_with`].
+    #[cfg(feature = "async")]
+    fn retrieve_multi_chunk_fixed_into_target(
+        &self,
+        array_subset: &dyn ArraySubsetTraits,
+        chunks: &dyn ArraySubsetTraits,
+        output_target: &ArrayBytesTarget<'_>,
+        concurrency: &ChunkConcurrency,
+        options: &CodecOptions,
+    ) -> Result<(), ArrayError> {
+        let array_subset_start = array_subset.start();
+        let (chunks_start, chunks_shape) = (chunks.start(), chunks.shape());
+        let read = |index: usize| -> Result<ChunkRead<'_>, ArrayError> {
+            let mut chunk_indices = unravel_index(index as u64, &chunks_shape)
+                .expect("the index of a chunk of `chunks`");
+            for (index, start) in std::iter::zip(&mut chunk_indices, chunks_start.iter()) {
+                *index += start;
+            }
+            let chunk_indices = &chunk_indices;
+            let chunk_subset = self.chunk_subset(chunk_indices)?;
+            let overlap = chunk_subset.overlap(array_subset)?;
+            // SAFETY: chunks represent disjoint array subsets
+            let target =
+                unsafe { output_target.subdivide(overlap.relative_to(&array_subset_start)?) }?;
+            Ok(ChunkRead {
+                key: self.chunk_key(chunk_indices)?,
+                shape: self.chunk_shape(chunk_indices)?,
+                indexer: PlanIndexer::Subset(overlap.relative_to(chunk_subset.start())?),
+                target,
+                prepared: None,
+            })
+        };
+        retrieve_chunks_with(
+            &self.codecs_bound(),
+            &self.readable_storage()?,
+            chunks.num_elements_usize(),
+            &read,
+            options,
+            &concurrency.resources,
+        )
+    }
+
     /// Retrieve `array_subset`, which spans `chunks`, into `output_target` with fixed-length data.
     ///
     /// Chunks run inline under a [`ChunkIoProbe`], and any it defers because a chunk fetch was slow
     /// run on the I/O pool.
+    #[cfg(not(feature = "async"))]
     fn retrieve_multi_chunk_fixed_into_target(
         &self,
         array_subset: &dyn ArraySubsetTraits,
@@ -1560,6 +1612,7 @@ impl<TStorage: ?Sized + SyncReadableStorageTraits + 'static> Array<TStorage> {
 
     /// Retrieve the `overlap` of the chunk at `chunk_indices` into `output_target` for a timed
     /// probe `sample`.
+    #[cfg(not(feature = "async"))]
     #[cold]
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
@@ -1757,14 +1810,11 @@ impl<TStorage: ?Sized> Array<TStorage> {
         read_hints: ReadHints,
         chunk_shape: &[NonZeroU64],
     ) -> bool {
-        let Some(min_bytes) = read_hints.ranged_read_min_bytes else {
-            return false;
-        };
-        if !self.codecs_bound().supports_ranged_whole_decode() {
-            return false;
-        }
-        zarrs_codec::plan::whole_chunk_hint(self.codecs_bound().as_ref(), chunk_shape).compute_bytes
-            >= min_bytes
+        crate::array::codec::planned_partial_decoder::should_ranged_whole_decode(
+            self.codecs_bound().as_ref(),
+            read_hints,
+            chunk_shape,
+        )
     }
 }
 

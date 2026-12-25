@@ -46,6 +46,7 @@ const DEFAULT_SYNC_IO_POOL_THRESHOLD: Option<Duration> = None;
 /// - `fetched_bytes_limit`: `Some(268_435_456)` (256 MiB)
 /// - `stream_encode_min_bytes`: `Some(1_048_576)` (1 MiB)
 /// - `sync_io_pool_threshold`: `Some(100 µs)` (`None` on `wasm32`)
+/// - `kept_decode_buffer_limit`: `0` (no decode buffers kept)
 #[derive(Debug, Clone)]
 pub struct Resources {
     compute: ComputeResources,
@@ -125,6 +126,28 @@ impl Resources {
         self
     }
 
+    /// Return the kept decode buffer limit (`0`, the default, keeps none; see
+    /// [`ComputeResources::kept_decode_buffer_limit`]).
+    #[must_use]
+    pub fn kept_decode_buffer_limit(&self) -> usize {
+        self.compute.kept_decode_buffer_limit()
+    }
+
+    /// Set the kept decode buffer limit (see [`ComputeResources::kept_decode_buffer_limit`]).
+    pub fn set_kept_decode_buffer_limit(&mut self, kept_decode_buffer_limit: usize) -> &mut Self {
+        self.compute
+            .set_kept_decode_buffer_limit(kept_decode_buffer_limit);
+        self
+    }
+
+    /// Set the kept decode buffer limit (see [`ComputeResources::kept_decode_buffer_limit`]).
+    #[must_use]
+    pub fn with_kept_decode_buffer_limit(mut self, kept_decode_buffer_limit: usize) -> Self {
+        self.compute
+            .set_kept_decode_buffer_limit(kept_decode_buffer_limit);
+        self
+    }
+
     /// Return the I/O concurrency target.
     ///
     /// This is the maximum number of concurrent storage requests targeted by an operation.
@@ -150,8 +173,15 @@ impl Resources {
     /// Return the read coalescing override, if set.
     ///
     /// Nearby byte ranges of the same key are coalesced into one storage request as hinted by
-    /// [`ReadHints::coalescing`](zarrs_storage::ReadHints::coalescing), unless overridden here.
+    /// [`ReadHints::coalescing`](zarrs_storage::ReadHints::coalescing) (or, for a chunk the store
+    /// answered would block, [`ReadHints::blocking_coalescing`](zarrs_storage::ReadHints::blocking_coalescing)),
+    /// unless overridden here.
     /// Set a [`ReadCoalescing`] with `max_coalesced_bytes == 0` to disable coalescing.
+    ///
+    /// The override is for reads that may wait for data I/O: a multi-chunk read (see
+    /// [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into)) reads a chunk
+    /// the store serves without waiting as the store hints, as its requests cost little, so a
+    /// `max_coalesced_bytes == 0` here does not disable coalescing for it.
     #[must_use]
     pub fn read_coalescing(&self) -> Option<ReadCoalescing> {
         self.read_coalescing
@@ -176,6 +206,12 @@ impl Resources {
     /// whose estimated compute size is at least `threshold` bytes onto Rayon so they do not block
     /// the async executor. When `None` (or on `wasm32`, or when polled on a Rayon thread), compute
     /// steps run inline on the polling task.
+    ///
+    /// A [`retrieve_chunks_into`](crate::array::codec::driver::retrieve_chunks_into) that reads on
+    /// reader threads (with the `async` feature, two or more chunks and more than half as many as
+    /// [`compute_target`](Self::compute_target) threads) offloads their decode steps likewise, so
+    /// with `None` it decodes where each chunk's read is (its reader, or the request thread that
+    /// finished the request it waited for).
     #[must_use]
     pub fn compute_offload_threshold(&self) -> Option<u64> {
         self.compute_offload_threshold
