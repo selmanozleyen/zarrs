@@ -46,6 +46,7 @@ const DEFAULT_SYNC_IO_POOL_THRESHOLD: Option<Duration> = None;
 /// - `fetched_bytes_limit`: `Some(268_435_456)` (256 MiB)
 /// - `stream_encode_min_bytes`: `Some(1_048_576)` (1 MiB)
 /// - `sync_io_pool_threshold`: `Some(100 µs)` (`None` on `wasm32`)
+/// - `kept_decode_buffer_limit`: `0` (no decode buffers kept)
 #[derive(Debug, Clone)]
 pub struct Resources {
     compute: ComputeResources,
@@ -122,6 +123,28 @@ impl Resources {
     #[must_use]
     pub fn with_compute_target(mut self, compute_target: usize) -> Self {
         self.compute.set_compute_target(compute_target);
+        self
+    }
+
+    /// Return the kept decode buffer limit (`0`, the default, keeps none; see
+    /// [`ComputeResources::kept_decode_buffer_limit`]).
+    #[must_use]
+    pub fn kept_decode_buffer_limit(&self) -> usize {
+        self.compute.kept_decode_buffer_limit()
+    }
+
+    /// Set the kept decode buffer limit (see [`ComputeResources::kept_decode_buffer_limit`]).
+    pub fn set_kept_decode_buffer_limit(&mut self, kept_decode_buffer_limit: usize) -> &mut Self {
+        self.compute
+            .set_kept_decode_buffer_limit(kept_decode_buffer_limit);
+        self
+    }
+
+    /// Set the kept decode buffer limit (see [`ComputeResources::kept_decode_buffer_limit`]).
+    #[must_use]
+    pub fn with_kept_decode_buffer_limit(mut self, kept_decode_buffer_limit: usize) -> Self {
+        self.compute
+            .set_kept_decode_buffer_limit(kept_decode_buffer_limit);
         self
     }
 

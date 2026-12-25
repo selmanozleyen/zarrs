@@ -438,4 +438,46 @@ mod tests {
             }
         }
     }
+
+    /// Reads of part of zstd chunks, which decode the whole chunk, give the same elements whether
+    /// the chunk is decoded into a new buffer or into a thread's kept buffer (a limit below the
+    /// chunk's 256 bytes keeps none), from one chunk or many, on one thread or a pool of readers.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn partial_reads_decode_into_kept_buffers() {
+        use crate::array::Resources;
+        let mut builder = ArrayBuilder::new(vec![64, 8], vec![16, 8], data_type::uint16(), 0u16);
+        builder.bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(1, false))]);
+        let array = builder
+            .build(Arc::new(MemoryStore::default()), "/array")
+            .unwrap();
+        let data: Vec<u16> = (0..512).collect();
+        array
+            .store_array_subset(&[0..64, 0..8], &data, &Resources::default())
+            .unwrap();
+        let subsets = [
+            [3..5, 0..8],
+            [3..4, 2..6],
+            [10..40, 1..7],
+            [0..64, 3..4],
+            [15..49, 0..8],
+        ];
+        for (limit, threads) in itertools::iproduct!([0, 100, 256, 1 << 20], [1, 8]) {
+            let resources = Resources::default()
+                .with_compute_target(threads)
+                .with_kept_decode_buffer_limit(limit);
+            for _ in 0..2 {
+                for [rows, cols] in &subsets {
+                    let read: Vec<u16> = array
+                        .retrieve_array_subset(&[rows.clone(), cols.clone()], &resources)
+                        .unwrap();
+                    let expected: Vec<u16> = rows
+                        .clone()
+                        .flat_map(|row| cols.clone().map(move |col| (row * 8 + col) as u16))
+                        .collect();
+                    assert_eq!(read, expected, "{limit} {threads} {rows:?} {cols:?}");
+                }
+            }
+        }
+    }
 }

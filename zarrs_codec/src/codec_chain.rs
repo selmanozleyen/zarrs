@@ -1128,6 +1128,8 @@ impl CodecChainBound {
         });
 
         let rem_end = if let Some(inner_mat) = inner_materialize {
+            // The stored bytes decode into a kept buffer, the steps after into new ones
+            let mut stored = true;
             for idx in (inner_mat..=from_idx).rev() {
                 if let SourceStep::Strip { prefix, suffix } = &steps[idx] {
                     let len = bytes.len() as u64;
@@ -1143,6 +1145,14 @@ impl CodecChainBound {
                     let start = usize::try_from(*prefix).unwrap();
                     let end = usize::try_from(*prefix + stripped_len).unwrap();
                     bytes = bytes.slice(start..end);
+                } else if std::mem::take(&mut stored) {
+                    bytes = crate::kept_buffer::decode(
+                        self.bytes_to_bytes[idx].as_ref(),
+                        bytes,
+                        &bytes_representations[idx],
+                        options,
+                        resources,
+                    )?;
                 } else {
                     bytes = self.bytes_to_bytes[idx].decode(
                         bytes,
