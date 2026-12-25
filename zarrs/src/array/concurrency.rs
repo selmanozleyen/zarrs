@@ -151,6 +151,9 @@ pub(crate) struct ChunkConcurrency {
     pub(crate) io_outer: usize,
     /// The resources of each chunk with `io_outer` chunks in flight.
     pub(crate) io_resources: Resources,
+    /// The resources of the read.
+    #[cfg(feature = "async")]
+    pub(crate) resources: Resources,
 }
 
 impl ChunkConcurrency {
@@ -174,6 +177,8 @@ impl ChunkConcurrency {
             compute_resources,
             io_outer,
             io_resources,
+            #[cfg(feature = "async")]
+            resources: resources.clone(),
         }
     }
 }

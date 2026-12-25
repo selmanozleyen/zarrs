@@ -7,9 +7,9 @@
 //! threads. Fast stores (below [`Resources::sync_io_pool_threshold`]) remain inline with zero
 //! background threads spawned.
 //!
-//! Synchronous multi-chunk array reads use the same pool: their chunks run inline under a
-//! [`ChunkIoProbe`] until a chunk fetch is found to be slow, and the rest run with
-//! [`drive_chunks_on_pool`].
+//! Synchronous multi-chunk array reads without the `async` feature use the same pool: their
+//! chunks run inline under a [`ChunkIoProbe`] until a chunk fetch is found to be slow, and the rest
+//! run with [`drive_chunks_on_pool`]. With it, they read through `retrieve_chunks_into`.
 
 use std::any::Any;
 use std::cell::Cell;
