@@ -16,6 +16,7 @@ maybe_send_sync::cfg_not_send! {
     use futures::executor::block_on;
     use futures::{stream, StreamExt};
     use zarrs_storage::byte_range::{ByteRange, ByteRangeIterator};
+    use zarrs_storage::storage_adapter::coalescing::CoalescingStorageAdapter;
     use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
     use zarrs_storage::storage_adapter::usage_log::UsageLogStorageAdapter;
     use zarrs_storage::{
@@ -132,6 +133,9 @@ maybe_send_sync::cfg_not_send! {
         block_on(round_trip(store.clone()));
         block_on(round_trip(Arc::new(StorageHandle::new(store.clone()))));
         block_on(round_trip(Arc::new(PerformanceMetricsStorageAdapter::new(
+            store.clone(),
+        ))));
+        block_on(round_trip(Arc::new(CoalescingStorageAdapter::new(
             store.clone(),
         ))));
         block_on(round_trip(Arc::new(UsageLogStorageAdapter::new(

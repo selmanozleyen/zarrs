@@ -10,6 +10,7 @@
 | [SyncToAsyncStorageAdapter]        |        | &check;  | &check;  | &check;  |         | &check; | [zarrs_storage]<sup>†</sup>    |
 | [UsageLogStorageAdapter]           |        | &check;  | &check;  | &check;  | &check; | &check; | [zarrs_storage]<sup>†</sup>    |
 | [PerformanceMetricsStorageAdapter] |        | &check;  | &check;  | &check;  | &check; | &check; | [zarrs_storage]<sup>†</sup>    |
+| [CoalescingStorageAdapter]         |        | &check;  | &check;  | &check;  | &check; | &check; | [zarrs_storage]<sup>†</sup>    |
 | [ZipStorageAdapter]                |        | &check;  |          | &check;  | &check; | &check; | [zarrs_zip]                    |
 
 <sup>† Re-exported in the `zarrs::storage` module.</sup>
@@ -39,4 +40,5 @@
 [SyncToAsyncStorageAdapter]: crate::storage::storage_adapter::sync_to_async::SyncToAsyncStorageAdapter
 [UsageLogStorageAdapter]: crate::storage::storage_adapter::usage_log::UsageLogStorageAdapter
 [PerformanceMetricsStorageAdapter]: crate::storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter
+[CoalescingStorageAdapter]: crate::storage::storage_adapter::coalescing::CoalescingStorageAdapter
 [ZipStorageAdapter]: https://docs.rs/zarrs_zip/latest/zarrs_zip/struct.ZipStorageAdapter.html
