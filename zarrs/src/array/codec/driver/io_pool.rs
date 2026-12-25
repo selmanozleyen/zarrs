@@ -74,8 +74,8 @@ struct PoolState {
 
 /// Lazily spawned thread pool dedicated strictly to blocking storage I/O calls.
 ///
-/// Worker threads never invoke Rayon or nested `IoPool` scopes, preventing pool starvation or
-/// lock-order deadlocks.
+/// Worker threads never run nested `IoPool` scopes and never wait on Rayon work (Rayon never waits
+/// on a worker). This prevents pool starvation or lock-order deadlocks.
 pub(super) struct IoPool {
     id: usize,
     max_threads: usize,
@@ -107,6 +107,12 @@ impl IoPool {
     pub(super) fn global() -> &'static Self {
         static GLOBAL: OnceLock<IoPool> = OnceLock::new();
         GLOBAL.get_or_init(|| Self::new(MAX_GLOBAL_IO_THREADS))
+    }
+
+    /// Returns `true` if the current thread is a worker of this pool.
+    #[cfg(feature = "async")]
+    pub(super) fn is_current(&self) -> bool {
+        CURRENT_POOL_ID.get() == self.id
     }
 
     /// Returns `true` if the current thread is a worker of any [`IoPool`].
@@ -200,6 +206,16 @@ impl IoPool {
                 self.inner.1.notify_one();
             }
         }
+    }
+
+    /// Run `job` on the pool, without waiting for it.
+    ///
+    /// A panic of `job` is caught, so the worker that runs it carries on.
+    #[cfg(feature = "async")]
+    pub(super) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        self.enqueue(Box::new(move || {
+            let _ = catch_unwind(AssertUnwindSafe(job));
+        }));
     }
 
     /// Execute `f` within a scoped borrow window whose spawned jobs are guaranteed to complete
