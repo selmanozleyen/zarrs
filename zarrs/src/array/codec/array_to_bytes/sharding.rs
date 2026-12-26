@@ -100,11 +100,10 @@ use zarrs_codec::ArrayBytesMask;
 use crate::array::array_bytes_internal::split_optional;
 use crate::array::chunk_grid::RegularBoundedChunkGrid;
 use crate::array::concurrency::{split_compute_resources, split_resources};
-use crate::array::iterators::ContiguousLinearisedIndices;
 use crate::array::{
-    ArrayBytes, ArrayBytesTarget, ArrayIndices, ArrayShape, ArraySubset, ArraySubsetTraits,
-    BytesRepresentation, ChunkGrid, ChunkShape, CodecChain, CodecChainBound, DataType, FillValue,
-    Indexer, IndexerError, RecommendedConcurrency, ravel_indices,
+    ArrayBytes, ArrayIndices, ArrayShape, ArraySubset, ArraySubsetTraits, BytesRepresentation,
+    ChunkGrid, ChunkShape, CodecChain, CodecChainBound, DataType, FillValue, Indexer, IndexerError,
+    RecommendedConcurrency, ravel_indices,
 };
 pub use sharding_codec::{ShardingCodec, ShardingCodecBound};
 pub use sharding_codec_builder::ShardingCodecBuilder;
@@ -570,8 +569,6 @@ fn group_indices_by_subchunk(
 struct BoxOutput {
     /// The shape of the box.
     shape: ArrayShape,
-    /// The number of elements of the box.
-    num_elements: u64,
     /// The position of the first element of the box in the output.
     offset: u64,
 }
@@ -625,40 +622,6 @@ impl SubchunkBoxes {
         } else {
             false
         }
-    }
-
-    /// Return a target of each piece, in the order of `pieces`, from the targets of the boxes.
-    ///
-    /// # Safety
-    /// No other target of these pieces may be live, e.g. these targets must be dropped before this is called again.
-    unsafe fn piece_targets<'a>(
-        &self,
-        box_targets: &[ArrayBytesTarget<'a>],
-    ) -> Result<Vec<ArrayBytesTarget<'a>>, CodecError> {
-        self.pieces
-            .iter()
-            // SAFETY: the pieces of a box are in distinct subchunks, so disjoint, and box targets are disjoint
-            .map(|piece| unsafe { box_targets[piece.box_index].subdivide(piece.in_box.clone()) })
-            .collect()
-    }
-
-    /// Copy `decoded`, the elements of the pieces in order, into `piece_targets`.
-    fn scatter_into(
-        &self,
-        data_type: &DataType,
-        decoded: &ArrayBytes,
-        piece_targets: &mut [ArrayBytesTarget<'_>],
-    ) -> Result<(), CodecError> {
-        let num_elements = self.num_elements();
-        decoded.validate(num_elements, data_type)?;
-        let mut start = 0;
-        for target in piece_targets {
-            let end = start + target.num_elements();
-            let run = ContiguousLinearisedIndices::new(&[start..end], &[num_elements])?;
-            decoded.extract_runs_into(&run, target)?;
-            start = end;
-        }
-        Ok(())
     }
 
     /// Return the position in the output of each element of the pieces, in order.
@@ -742,7 +705,6 @@ impl BoxGroups {
             let start = subset.start();
             outputs.push(BoxOutput {
                 shape: subset.shape().into_owned(),
-                num_elements,
                 offset,
             });
             offset = offset
@@ -784,41 +746,6 @@ impl BoxGroups {
             boxes: outputs,
             groups: groups.into_values().collect(),
         })
-    }
-
-    /// Return a target of each box with the shape of the box, from `output_target` with the shape `[len]`.
-    ///
-    /// Returns an error if `output_target` does not have the shape `[len]`.
-    fn box_targets<'a>(
-        &self,
-        output_target: &'a mut ArrayBytesTarget<'_>,
-    ) -> Result<Vec<ArrayBytesTarget<'a>>, CodecError> {
-        let len = self.boxes.last().map_or(0, |b| b.offset + b.num_elements);
-        if output_target.shape() != [len] {
-            return Err(CodecError::Other(format!(
-                "a box list target must have the shape [{len}], got {:?}",
-                output_target.shape()
-            )));
-        }
-        let output_target = output_target.reborrow();
-        self.boxes
-            .iter()
-            .map(|box_output| {
-                let end = box_output.offset + box_output.num_elements;
-                let segment = ArraySubset::new_with_ranges(&[box_output.offset..end]);
-                // SAFETY: the output segments of the boxes are disjoint, and borrow `output_target` mutably
-                let mut target = unsafe { output_target.subdivide(segment) }?;
-                // An empty box has no pieces, so its target is left unshaped: its other extents can
-                // be of any size
-                if box_output.num_elements == 0 || target.reshape_in_place(&box_output.shape) {
-                    Ok(target)
-                } else {
-                    Err(CodecError::Other(
-                        "cannot reshape an output segment to its box".to_string(),
-                    ))
-                }
-            })
-            .collect()
     }
 }
 

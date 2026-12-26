@@ -293,25 +293,27 @@ unsafe impl<T: AsyncBytesPartialDecoderTraits + ?Sized + 'static>
                 if let Some(shard_index) = self.shard_index.as_deref()
                     && let Some(boxes) = super::boxes_read_box_by_box(indexer, &self.subchunk_shape)
                 {
-                    return if let Some(mut target) = output_target.reshaped(&[indexer.len()]) {
-                        let boxes =
-                            super::BoxGroups::new(&self.subchunk_grid, &boxes, indexer.len())?;
-                        partial_decode_fixed_boxes_into(
-                            &self.input_handle,
-                            &self.subchunk_shape,
-                            &self.inner_codecs,
-                            shard_index,
-                            &boxes,
-                            options,
-                            resources,
-                            &mut target,
+                    // Reject a mismatched target before decoding any subchunk
+                    output_target.check_data_type(data_type)?;
+                    let boxes = super::BoxGroups::new(&self.subchunk_grid, &boxes, indexer.len())?;
+                    let decoded = decode_box_groups(
+                        &self.input_handle,
+                        &self.subchunk_shape,
+                        &self.inner_codecs,
+                        shard_index,
+                        &boxes,
+                        options,
+                        resources,
+                    )
+                    .await?;
+                    return decoded.into_iter().try_for_each(|(bytes, positions)| {
+                        decode_into_array_bytes_target_elements(
+                            data_type,
+                            &bytes,
+                            &positions,
+                            output_target,
                         )
-                        .await
-                    } else {
-                        let decoded_value =
-                            self.partial_decode(indexer, options, resources).await?;
-                        decode_into_array_bytes_target(data_type, &decoded_value, output_target)
-                    };
+                    });
                 }
                 partial_decode_fixed_indexer_into(
                     &self.input_handle,
@@ -809,33 +811,21 @@ async fn partial_decode_boxes<T: AsyncBytesPartialDecoderTraits + ?Sized + 'stat
     resources: &Resources,
 ) -> Result<ArrayBytes<'static>, CodecError> {
     let boxes = super::BoxGroups::new(subchunk_grid, boxes, len)?;
-    if let Some(mut buffers) = FixedDecodeBuffers::new(inner_codecs.data_type(), &[len]) {
-        partial_decode_fixed_boxes_into(
-            input_handle,
-            subchunk_shape,
-            inner_codecs,
-            shard_index,
-            &boxes,
-            options,
-            resources,
-            &mut buffers.target()?,
-        )
-        .await?;
-        // SAFETY: partial_decode_fixed_boxes_into satisfies the target's output requirements
-        Ok(unsafe { buffers.into_array_bytes() })
-    } else {
-        partial_decode_merged_boxes(
-            input_handle,
-            subchunk_shape,
-            inner_codecs,
-            shard_index,
-            &boxes,
-            len,
-            options,
-            resources,
-        )
-        .await
-    }
+    let decoded = decode_box_groups(
+        input_handle,
+        subchunk_shape,
+        inner_codecs,
+        shard_index,
+        &boxes,
+        options,
+        resources,
+    )
+    .await?;
+    super::merge_indexer_subchunks(
+        decoded,
+        usize::try_from(len).unwrap(),
+        inner_codecs.data_type(),
+    )
 }
 
 /// Decode the pieces of a subchunk of a box list, in order, or return [`None`] if the subchunk is missing.
@@ -890,9 +880,10 @@ async fn decode_subchunk_boxes<T: AsyncBytesPartialDecoderTraits + ?Sized + 'sta
     ))
 }
 
-/// Decode the box list `boxes` into `output_target` with the shape `[len]`, with one partial decoder and one partial decode per subchunk.
-#[expect(clippy::too_many_arguments)]
-async fn partial_decode_fixed_boxes_into<T: AsyncBytesPartialDecoderTraits + ?Sized + 'static>(
+/// Partially decode the pieces of the box list `boxes` in each subchunk, with one partial decoder and one partial decode per subchunk.
+///
+/// Returns the decoded pieces of each subchunk with the output position of each of their elements.
+async fn decode_box_groups<T: AsyncBytesPartialDecoderTraits + ?Sized + 'static>(
     input_handle: &Arc<T>,
     subchunk_shape: &[NonZeroU64],
     inner_codecs: &Arc<CodecChainBound>,
@@ -900,15 +891,11 @@ async fn partial_decode_fixed_boxes_into<T: AsyncBytesPartialDecoderTraits + ?Si
     boxes: &super::BoxGroups,
     options: &CodecOptions,
     resources: &Resources,
-    output_target: &mut ArrayBytesTarget<'_>,
-) -> Result<(), CodecError> {
+) -> Result<Vec<(ArrayBytes<'static>, Vec<usize>)>, CodecError> {
     let data_type = inner_codecs.data_type();
-    // Reject a mismatched target before decoding any subchunk
-    output_target.check_data_type(data_type)?;
     let fill_value = inner_codecs
         .fill_value()
         .ok_or(CodecError::UndefinedFillValue)?;
-    let box_targets = boxes.box_targets(output_target)?;
     let (subchunk_concurrent_limit, resources) =
         super::get_concurrent_target_and_partial_resources(
             inner_codecs,
@@ -917,65 +904,8 @@ async fn partial_decode_fixed_boxes_into<T: AsyncBytesPartialDecoderTraits + ?Si
             resources,
         )?;
     let resources = &resources;
-    let box_targets = &box_targets;
     // Groups are streamed by index, as a stream of references is not general enough for a `Send` future
     futures::stream::iter(0..boxes.groups.len())
-        .map(|group| async move {
-            let decoded = decode_subchunk_boxes(
-                input_handle,
-                inner_codecs,
-                shard_index,
-                &boxes.groups[group],
-                options,
-                resources,
-            )
-            .await?;
-            Ok::<_, CodecError>((group, decoded))
-        })
-        .buffer_unordered(subchunk_concurrent_limit)
-        .try_for_each(|(group, decoded)| {
-            let group = &boxes.groups[group];
-            // SAFETY: each group is placed once, and its pieces are disjoint from those of other groups
-            let result = unsafe { group.piece_targets(box_targets) }.and_then(|mut targets| {
-                if let Some(decoded) = decoded {
-                    group.scatter_into(data_type, &decoded, &mut targets)
-                } else {
-                    targets
-                        .iter_mut()
-                        .try_for_each(|target| copy_fill_value_into(data_type, fill_value, target))
-                }
-            });
-            futures::future::ready(result)
-        })
-        .await
-}
-
-/// Partially decode the box list `boxes` of `len` elements of any data type, with one partial decoder and one partial decode per subchunk, and merge the subchunks.
-#[expect(clippy::too_many_arguments)]
-async fn partial_decode_merged_boxes<T: AsyncBytesPartialDecoderTraits + ?Sized + 'static>(
-    input_handle: &Arc<T>,
-    subchunk_shape: &[NonZeroU64],
-    inner_codecs: &Arc<CodecChainBound>,
-    shard_index: &[u64],
-    boxes: &super::BoxGroups,
-    len: u64,
-    options: &CodecOptions,
-    resources: &Resources,
-) -> Result<ArrayBytes<'static>, CodecError> {
-    let data_type = inner_codecs.data_type();
-    let fill_value = inner_codecs
-        .fill_value()
-        .ok_or(CodecError::UndefinedFillValue)?;
-    let (subchunk_concurrent_limit, resources) =
-        super::get_concurrent_target_and_partial_resources(
-            inner_codecs,
-            subchunk_shape,
-            boxes.groups.len(),
-            resources,
-        )?;
-    let resources = &resources;
-    // Groups are streamed by index, as a stream of references is not general enough for a `Send` future
-    let decoded = futures::stream::iter(0..boxes.groups.len())
         .map(|group| async move {
             let group = &boxes.groups[group];
             let bytes = if let Some(bytes) = decode_subchunk_boxes(
@@ -996,6 +926,5 @@ async fn partial_decode_merged_boxes<T: AsyncBytesPartialDecoderTraits + ?Sized 
         })
         .buffer_unordered(subchunk_concurrent_limit)
         .try_collect::<Vec<_>>()
-        .await?;
-    super::merge_indexer_subchunks(decoded, usize::try_from(len).unwrap(), data_type)
+        .await
 }
