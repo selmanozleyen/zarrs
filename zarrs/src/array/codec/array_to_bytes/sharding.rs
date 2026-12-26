@@ -102,7 +102,7 @@ use crate::array::chunk_grid::RegularBoundedChunkGrid;
 use crate::array::concurrency::{split_compute_resources, split_resources};
 use crate::array::{
     ArrayIndices, ChunkGrid, ChunkShape, CodecChain, CodecChainBound, DataType, FillValue, Indexer,
-    IndexerError, ravel_indices,
+    IndexerError, ravel_indices, unravel_index,
 };
 pub use sharding_codec::{ShardingCodec, ShardingCodecBound};
 pub use sharding_codec_builder::ShardingCodecBuilder;
@@ -413,167 +413,218 @@ fn partial_decode_empty_shard<'a>(
     ArrayBytes::new_fill_value(data_type, indexer.len(), fill_value).map_err(CodecError::from)
 }
 
-/// Selected elements in one subchunk, in their original indexer order.
-struct SubchunkIndices {
+/// Runs of selected elements in one subchunk, in their original indexer order.
+///
+/// A run is contiguous both in the subchunk (in C order) and in the output of the shard indexer.
+struct SubchunkRuns {
     /// The shape of the subchunk, clipped to the shard shape.
     subchunk_shape: ChunkShape,
-    /// The indices of each element within the subchunk, flattened.
-    indices: Vec<u64>,
-    /// The position of each element in the shard indexer.
-    positions: Vec<usize>,
+    /// The linearised index in the subchunk of the first element of each run, and its number of elements.
+    runs: Vec<(u64, u64)>,
+    /// The position in the output of the first element of each run, and its number of elements.
+    positions: Vec<(usize, usize)>,
+    /// The number of elements of the runs.
+    len: u64,
 }
 
-impl SubchunkIndices {
+impl SubchunkRuns {
     fn new(subchunk_shape: ChunkShape) -> Self {
         Self {
             subchunk_shape,
-            indices: Vec::new(),
+            runs: Vec::new(),
             positions: Vec::new(),
+            len: 0,
         }
     }
 
-    fn elements(&self) -> std::slice::ChunksExact<'_, u64> {
-        self.indices.chunks_exact(self.dimensionality())
+    /// Append a run, extending the last run if the two are contiguous in the subchunk and the output.
+    fn push(&mut self, index: u64, position: usize, len: u64) {
+        let len_usize = usize::try_from(len).unwrap();
+        if let (Some((last_index, last_len)), Some((last_position, last_count))) =
+            (self.runs.last_mut(), self.positions.last_mut())
+            && *last_index + *last_len == index
+            && *last_position + *last_count == position
+        {
+            *last_len += len;
+            *last_count += len_usize;
+        } else {
+            self.runs.push((index, len));
+            self.positions.push((position, len_usize));
+        }
+        self.len += len;
+    }
+
+    fn shape(&self) -> ArrayIndices {
+        self.subchunk_shape.iter().map(|size| size.get()).collect()
     }
 }
 
-impl Indexer for SubchunkIndices {
+impl Indexer for SubchunkRuns {
     fn dimensionality(&self) -> usize {
         self.subchunk_shape.len()
     }
 
     fn len(&self) -> u64 {
-        self.positions.len() as u64
+        self.len
     }
 
     fn output_shape(&self) -> Vec<u64> {
-        vec![self.len()]
+        vec![self.len]
     }
 
     fn validate(&self, array_shape: &[u64]) -> Result<(), IndexerError> {
-        if self.dimensionality() != array_shape.len() {
-            return Err(IndexerError::new_incompatible_dimensionality(
-                self.dimensionality(),
-                array_shape.len(),
-            ));
-        }
-        self.elements().try_for_each(|indices| {
-            if std::iter::zip(indices, array_shape).any(|(index, size)| index >= size) {
-                Err(IndexerError::new_oob(
-                    indices.to_vec(),
-                    array_shape.to_vec(),
-                ))
-            } else {
-                Ok(())
-            }
-        })
+        self.iter_contiguous_linearised_indices(array_shape)
+            .map(|_| ())
     }
 
     fn iter_indices(&self) -> Box<dyn IndexerIterator<Item = ArrayIndices>> {
-        let dimensionality = self.dimensionality();
-        let indices = self.indices.clone();
-        Box::new((0..self.positions.len()).map(move |element| {
-            indices[element * dimensionality..(element + 1) * dimensionality]
-                .iter()
-                .copied()
-                .collect()
-        }))
+        let shape = self.shape();
+        let runs = self.runs.clone();
+        Box::new(
+            runs.into_iter()
+                .flat_map(|(index, len)| index..index + len)
+                .map(move |index| unravel_index(index, &shape).expect("in bounds")),
+        )
     }
 
     fn iter_linearised_indices(
         &self,
         array_shape: &[u64],
     ) -> Result<Box<dyn IndexerIterator<Item = u64>>, IndexerError> {
-        if self.dimensionality() != array_shape.len() {
-            return Err(IndexerError::new_incompatible_dimensionality(
-                self.dimensionality(),
-                array_shape.len(),
-            ));
-        }
-        let elements = self.elements();
-        let mut linearised_indices = Vec::with_capacity(elements.size_hint().0);
-        for indices in elements {
-            linearised_indices
-                .push(ravel_indices(indices, array_shape).ok_or_else(|| {
-                    IndexerError::new_oob(indices.to_vec(), array_shape.to_vec())
-                })?);
-        }
-        Ok(Box::new(linearised_indices.into_iter()))
+        let runs = self.iter_contiguous_linearised_indices(array_shape)?;
+        Ok(Box::new(runs.flat_map(|(index, len)| index..index + len)))
     }
 
     fn iter_contiguous_linearised_indices(
         &self,
         array_shape: &[u64],
     ) -> Result<Box<dyn IndexerIterator<Item = (u64, u64)>>, IndexerError> {
-        Ok(Box::new(
-            self.iter_linearised_indices(array_shape)?
-                .map(|index| (index, 1)),
-        ))
+        if self.dimensionality() != array_shape.len() {
+            return Err(IndexerError::new_incompatible_dimensionality(
+                self.dimensionality(),
+                array_shape.len(),
+            ));
+        }
+        let shape = self.shape();
+        if shape.as_slice() == array_shape {
+            // The runs are within the subchunk by construction.
+            // Runs adjacent in the subchunk (but not in the output) are read as one.
+            let mut runs: Vec<(u64, u64)> = Vec::with_capacity(self.runs.len());
+            for &(index, len) in &self.runs {
+                match runs.last_mut() {
+                    Some((last_index, last_len)) if *last_index + *last_len == index => {
+                        *last_len += len;
+                    }
+                    _ => runs.push((index, len)),
+                }
+            }
+            return Ok(Box::new(runs.into_iter()));
+        }
+        // Re-linearise each element in `array_shape`
+        let mut runs = Vec::with_capacity(self.runs.len());
+        for index in self
+            .runs
+            .iter()
+            .flat_map(|&(index, len)| index..index + len)
+        {
+            let indices = unravel_index(index, &shape).expect("in bounds");
+            let index = ravel_indices(&indices, array_shape)
+                .ok_or_else(|| IndexerError::new_oob(indices.to_vec(), array_shape.to_vec()))?;
+            runs.push((index, 1));
+        }
+        Ok(Box::new(runs.into_iter()))
     }
 }
 
-/// Group a validated shard indexer by subchunk, retaining duplicate coordinates.
+/// Group a validated shard indexer by subchunk, as runs of elements that are contiguous in a subchunk and in the output, retaining duplicate elements.
 ///
 /// Groups are ordered by raveled subchunk index.
-/// Returns an error if the indexer yields a number of elements other than its length.
+/// Returns an error if the indexer yields elements out of bounds of the shard, or a number of elements other than its length.
 fn group_indices_by_subchunk(
     subchunk_grid: &RegularBoundedChunkGrid,
     subchunk_shape: &[NonZeroU64],
     indexer: &dyn Indexer,
-) -> Result<BTreeMap<u64, SubchunkIndices>, CodecError> {
-    let mut groups: BTreeMap<u64, SubchunkIndices> = BTreeMap::new();
-    let mut num_elements = 0;
-    for (position, indices) in indexer.iter_indices().enumerate() {
-        num_elements = position + 1;
-        if indices.len() != subchunk_shape.len() {
-            return Err(CodecError::IncompatibleDimensionalityError(
-                zarrs_chunk_grid::IncompatibleDimensionalityError::new(
-                    indices.len(),
-                    subchunk_shape.len(),
-                ),
-            ));
-        }
-        let subchunk_indices: ArrayIndices = std::iter::zip(&indices, subchunk_shape)
-            .map(|(&i, &cs)| i / cs)
-            .collect();
-        let subchunk_index = ravel_indices(&subchunk_indices, subchunk_grid.grid_shape())
-            .ok_or_else(|| {
-                CodecError::Other("indexer coordinate out of bounds of shard".to_string())
-            })?;
-        let group = match groups.entry(subchunk_index) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let shape = subchunk_grid
-                    .chunk_shape(&subchunk_indices)
-                    .map_err(CodecError::IncompatibleDimensionalityError)?
-                    .ok_or_else(|| {
-                        CodecError::Other("indexer coordinate out of bounds of shard".to_string())
-                    })?;
-                entry.insert(SubchunkIndices::new(shape))
+) -> Result<Vec<(u64, SubchunkRuns)>, CodecError> {
+    let out_of_bounds =
+        || CodecError::Other("indexer coordinate out of bounds of shard".to_string());
+    let shard_shape = subchunk_grid.array_shape();
+    let grid_shape = subchunk_grid.grid_shape();
+    let mut slots: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut groups: Vec<(u64, SubchunkRuns)> = Vec::new();
+    let mut last_slot: Option<(u64, usize)> = None;
+    let mut position = 0usize;
+    for (start, len) in indexer.iter_contiguous_linearised_indices(shard_shape)? {
+        let end = start.checked_add(len).ok_or_else(out_of_bounds)?;
+        let mut index = start;
+        while index < end {
+            // The subchunk of the element at `index`, its linearised index in the subchunk, and
+            // the number of elements from it to the end of its row in the subchunk
+            let mut remainder = index;
+            let (mut subchunk_index, mut grid_stride) = (0u64, 1u64);
+            let (mut local_index, mut local_stride) = (0u64, 1u64);
+            let mut row_len = None;
+            for ((&size, subchunk_size), &grid_size) in
+                std::iter::zip(std::iter::zip(shard_shape, subchunk_shape), grid_shape).rev()
+            {
+                let subchunk_size = subchunk_size.get();
+                let i = remainder % size;
+                remainder /= size;
+                let (chunk, local) = (i / subchunk_size, i % subchunk_size);
+                let clipped_size = subchunk_size.min(size - chunk * subchunk_size);
+                row_len.get_or_insert(clipped_size - local);
+                subchunk_index += chunk * grid_stride;
+                grid_stride *= grid_size;
+                local_index += local * local_stride;
+                local_stride *= clipped_size;
             }
-        };
-        group
-            .indices
-            .extend(std::iter::zip(&indices, subchunk_shape).map(|(&i, &cs)| i % cs));
-        group.positions.push(position);
+            if remainder != 0 {
+                return Err(out_of_bounds());
+            }
+            let len = row_len.unwrap_or(1).min(end - index);
+            let slot = match last_slot {
+                Some((last_index, slot)) if last_index == subchunk_index => slot,
+                _ => {
+                    let slot = match slots.entry(subchunk_index) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            let chunk_indices = unravel_index(subchunk_index, grid_shape)
+                                .ok_or_else(out_of_bounds)?;
+                            let shape = subchunk_grid
+                                .chunk_shape(&chunk_indices)
+                                .map_err(CodecError::IncompatibleDimensionalityError)?
+                                .ok_or_else(out_of_bounds)?;
+                            groups.push((subchunk_index, SubchunkRuns::new(shape)));
+                            *entry.insert(groups.len() - 1)
+                        }
+                    };
+                    last_slot = Some((subchunk_index, slot));
+                    slot
+                }
+            };
+            groups[slot].1.push(local_index, position, len);
+            position += usize::try_from(len).unwrap();
+            index += len;
+        }
     }
-    let num_elements = num_elements as u64;
+    let num_elements = position as u64;
     if num_elements != indexer.len() {
         return Err(InvalidNumberOfElementsError::new(num_elements, indexer.len()).into());
     }
+    groups.sort_unstable_by_key(|&(subchunk_index, _)| subchunk_index);
     Ok(groups)
 }
 
-/// Restore indexer order after independently decoding each subchunk's selected elements.
+/// Restore indexer order after independently decoding each subchunk's runs.
 fn merge_indexer_subchunks(
-    groups: Vec<(ArrayBytes<'static>, Vec<usize>)>,
+    groups: Vec<(ArrayBytes<'static>, Vec<(usize, usize)>)>,
     num_elements: usize,
     data_type: &DataType,
 ) -> Result<ArrayBytes<'static>, CodecError> {
     let mut num_decoded = 0;
     for (bytes, positions) in &groups {
-        bytes.validate(positions.len() as u64, data_type)?;
-        num_decoded += positions.len();
+        let len: usize = positions.iter().map(|&(_, len)| len).sum();
+        bytes.validate(len as u64, data_type)?;
+        num_decoded += len;
     }
     if num_decoded != num_elements {
         return Err(CodecError::Other(format!(
@@ -585,12 +636,12 @@ fn merge_indexer_subchunks(
 
 /// Merge subchunk groups validated by [`merge_indexer_subchunks`].
 fn merge_validated_indexer_subchunks(
-    groups: Vec<(ArrayBytes<'static>, Vec<usize>)>,
+    groups: Vec<(ArrayBytes<'static>, Vec<(usize, usize)>)>,
     num_elements: usize,
     data_type: &DataType,
 ) -> Result<ArrayBytes<'static>, CodecError> {
     if groups.len() == 1 {
-        // Positions within a group are ascending and cover every element, so already in order
+        // Runs within a group are ascending and cover every element, so already in order
         let (bytes, _) = groups.into_iter().next().expect("one group");
         return Ok(bytes);
     }
@@ -612,9 +663,12 @@ fn merge_validated_indexer_subchunks(
         let mut output = vec![0; num_elements * element_size];
         for (bytes, positions) in groups {
             let bytes = bytes.into_fixed()?;
-            for (element, position) in positions.into_iter().enumerate() {
-                output[position * element_size..(position + 1) * element_size]
-                    .copy_from_slice(&bytes[element * element_size..(element + 1) * element_size]);
+            let mut element = 0;
+            for (position, len) in positions {
+                output[position * element_size..(position + len) * element_size].copy_from_slice(
+                    &bytes[element * element_size..(element + len) * element_size],
+                );
+                element += len;
             }
         }
         Ok(output.into())
@@ -626,7 +680,10 @@ fn merge_validated_indexer_subchunks(
         let mut elements: Vec<&[u8]> = vec![&[]; num_elements];
         let mut bytes_len = 0;
         for (positions, bytes) in &groups {
-            for (element, &position) in positions.iter().enumerate() {
+            let elements_of_runs = positions
+                .iter()
+                .flat_map(|&(position, len)| position..position + len);
+            for (element, position) in elements_of_runs.enumerate() {
                 let value = &bytes.bytes()[bytes.offsets().element_range(element)];
                 elements[position] = value;
                 bytes_len += value.len();
@@ -725,7 +782,8 @@ fn subchunk_updates<'a>(
                 let positions: Vec<ArrayIndices> = group
                     .positions
                     .iter()
-                    .map(|&position| std::iter::once(position as u64).collect())
+                    .flat_map(|&(position, len)| position..position + len)
+                    .map(|position| std::iter::once(position as u64).collect())
                     .collect();
                 Ok(SubchunkUpdate {
                     subchunk_index,

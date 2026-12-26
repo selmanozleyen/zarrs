@@ -19,8 +19,7 @@ use crate::array::{
 use zarrs_codec::async_prelude::array_to_bytes::*;
 use zarrs_codec::{
     ByteIntervalPartialDecoder, InvalidNumberOfElementsError, copy_fill_value_into,
-    copy_fill_value_into_elements, decode_into_array_bytes_target,
-    decode_into_array_bytes_target_elements,
+    decode_into_array_bytes_target,
 };
 use zarrs_storage::StorageError;
 use zarrs_storage::byte_range::{ByteLength, ByteOffset, ByteRange};
@@ -721,35 +720,27 @@ async fn partial_decode_fixed_indexer_into<T: AsyncBytesPartialDecoderTraits + ?
         };
     }
 
-    futures::stream::iter(groups)
+    let decoded = futures::stream::iter(groups)
         .map(|(subchunk_index, group)| async move {
             let bytes = if let Some(decoder) =
                 subchunk_decoder(subchunk_index, &group.subchunk_shape).await?
             {
-                Some(
-                    decoder
-                        .partial_decode(&group, options, resources)
-                        .await?
-                        .into_owned(),
-                )
+                decoder
+                    .partial_decode(&group, options, resources)
+                    .await?
+                    .into_owned()
             } else {
-                None
+                ArrayBytes::new_fill_value(data_type, group.len(), fill_value)?
             };
-            Ok::<_, CodecError>((group.positions, bytes))
+            Ok::<_, CodecError>((bytes, group.positions))
         })
         .buffer_unordered(subchunk_concurrent_limit)
-        .try_for_each(|(positions, bytes)| {
-            let result = if let Some(bytes) = bytes {
-                decode_into_array_bytes_target_elements(
-                    data_type,
-                    &bytes,
-                    &positions,
-                    output_target,
-                )
-            } else {
-                copy_fill_value_into_elements(data_type, fill_value, &positions, output_target)
-            };
-            futures::future::ready(result)
-        })
-        .await
+        .try_collect::<Vec<_>>()
+        .await?;
+    let bytes = super::merge_indexer_subchunks(
+        decoded,
+        usize::try_from(indexer.len()).unwrap(),
+        data_type,
+    )?;
+    decode_into_array_bytes_target(data_type, &bytes, output_target)
 }

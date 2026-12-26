@@ -19,8 +19,7 @@ use crate::array::{
 use zarrs_codec::sync_prelude::array_to_bytes::*;
 use zarrs_codec::{
     ByteIntervalPartialDecoder, InvalidNumberOfElementsError, copy_fill_value_into,
-    copy_fill_value_into_elements, decode_into_array_bytes_target,
-    decode_into_array_bytes_target_elements,
+    decode_into_array_bytes_target,
 };
 use zarrs_storage::StorageError;
 use zarrs_storage::byte_range::{ByteLength, ByteOffset, ByteRange};
@@ -686,24 +685,21 @@ fn partial_decode_fixed_indexer_into<T: SyncBytesPartialDecoderTraits + ?Sized +
         .collect::<Vec<_>>()
         .concurrent_limit(subchunk_concurrent_limit)
         .map(|(subchunk_index, group)| {
-            let bytes = subchunk_decoder(subchunk_index, &group.subchunk_shape)?
-                .map(|decoder| {
-                    Ok::<_, CodecError>(
-                        decoder
-                            .partial_decode(&group, options, &resources)?
-                            .into_owned(),
-                    )
-                })
-                .transpose()?;
-            Ok::<_, CodecError>((group.positions, bytes))
+            let bytes =
+                if let Some(decoder) = subchunk_decoder(subchunk_index, &group.subchunk_shape)? {
+                    decoder
+                        .partial_decode(&group, options, &resources)?
+                        .into_owned()
+                } else {
+                    ArrayBytes::new_fill_value(data_type, group.len(), fill_value)?
+                };
+            Ok::<_, CodecError>((bytes, group.positions))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    for (positions, bytes) in decoded {
-        if let Some(bytes) = bytes {
-            decode_into_array_bytes_target_elements(data_type, &bytes, &positions, output_target)?;
-        } else {
-            copy_fill_value_into_elements(data_type, fill_value, &positions, output_target)?;
-        }
-    }
-    Ok(())
+    let bytes = super::merge_indexer_subchunks(
+        decoded,
+        usize::try_from(indexer.len()).unwrap(),
+        data_type,
+    )?;
+    decode_into_array_bytes_target(data_type, &bytes, output_target)
 }
