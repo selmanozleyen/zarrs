@@ -181,8 +181,13 @@ where
             resources,
         )?;
 
-        let decoded = if let Some(decoded) = decoded {
-            ArrayBytes::from(self.decode_bytes(CowBytes::from(decoded.concat()))?)
+        let decoded = if let Some(mut decoded) = decoded {
+            let bytes = if decoded.len() == 1 {
+                decoded.remove(0)
+            } else {
+                CowBytes::from(decoded.concat())
+            };
+            ArrayBytes::from(self.decode_bytes(bytes)?)
         } else {
             ArrayBytes::new_fill_value(&self.data_type, indexer.len(), self.fill_value()?)?
         };
@@ -235,8 +240,13 @@ where
             .partial_decode_many(Box::new(byte_ranges), options, resources)
             .await?;
 
-        let decoded = if let Some(decoded) = decoded {
-            ArrayBytes::from(self.decode_bytes(CowBytes::from(decoded.concat()))?)
+        let decoded = if let Some(mut decoded) = decoded {
+            let bytes = if decoded.len() == 1 {
+                decoded.remove(0)
+            } else {
+                CowBytes::from(decoded.concat())
+            };
+            ArrayBytes::from(self.decode_bytes(bytes)?)
         } else {
             ArrayBytes::new_fill_value(&self.data_type, indexer.len(), self.fill_value()?)?
         };
