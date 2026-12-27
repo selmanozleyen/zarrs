@@ -84,6 +84,7 @@ mod sharding_partial_decoder_sync;
 mod sharding_partial_encoder;
 #[cfg(feature = "async")]
 mod sharding_partial_encoder_async;
+mod subchunk_reads;
 
 pub use sharding_partial_decoder_sync::ShardingPartialDecoder;
 
@@ -108,6 +109,7 @@ pub use sharding_codec::{ShardingCodec, ShardingCodecBound};
 pub use sharding_codec_builder::ShardingCodecBuilder;
 pub(crate) use sharding_options::RequireDivisibleSubchunks;
 pub use sharding_options::{ShardingCodecOptions, SubchunkWriteOrder};
+use subchunk_reads::{Positions, group_reads_by_subchunk};
 use zarrs_codec::InvalidNumberOfElementsError;
 use zarrs_codec::sync_prelude::array_to_bytes::*;
 use zarrs_metadata::v3::MetadataV3;
@@ -566,7 +568,7 @@ fn group_indices_by_subchunk(
 
 /// Restore indexer order after independently decoding each subchunk's selected elements.
 fn merge_indexer_subchunks(
-    groups: Vec<(ArrayBytes<'static>, Vec<usize>)>,
+    groups: Vec<(ArrayBytes<'static>, Positions)>,
     num_elements: usize,
     data_type: &DataType,
 ) -> Result<ArrayBytes<'static>, CodecError> {
@@ -585,7 +587,7 @@ fn merge_indexer_subchunks(
 
 /// Merge subchunk groups validated by [`merge_indexer_subchunks`].
 fn merge_validated_indexer_subchunks(
-    groups: Vec<(ArrayBytes<'static>, Vec<usize>)>,
+    groups: Vec<(ArrayBytes<'static>, Positions)>,
     num_elements: usize,
     data_type: &DataType,
 ) -> Result<ArrayBytes<'static>, CodecError> {
@@ -612,9 +614,12 @@ fn merge_validated_indexer_subchunks(
         let mut output = vec![0; num_elements * element_size];
         for (bytes, positions) in groups {
             let bytes = bytes.into_fixed()?;
-            for (element, position) in positions.into_iter().enumerate() {
-                output[position * element_size..(position + 1) * element_size]
-                    .copy_from_slice(&bytes[element * element_size..(element + 1) * element_size]);
+            let mut offset = 0;
+            for (position, len) in positions.iter_output_runs() {
+                let start = position * element_size;
+                let size = len * element_size;
+                output[start..start + size].copy_from_slice(&bytes[offset..offset + size]);
+                offset += size;
             }
         }
         Ok(output.into())
@@ -626,7 +631,11 @@ fn merge_validated_indexer_subchunks(
         let mut elements: Vec<&[u8]> = vec![&[]; num_elements];
         let mut bytes_len = 0;
         for (positions, bytes) in &groups {
-            for (element, &position) in positions.iter().enumerate() {
+            for (element, position) in positions
+                .iter_output_runs()
+                .flat_map(|(i, n)| i..i + n)
+                .enumerate()
+            {
                 let value = &bytes.bytes()[bytes.offsets().element_range(element)];
                 elements[position] = value;
                 bytes_len += value.len();
