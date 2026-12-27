@@ -848,6 +848,12 @@ impl ArrayToBytesCodecTraits for CodecChainBound {
         Some(self)
     }
 
+    fn is_decode_passthrough(&self, shape: &[NonZeroU64]) -> Result<bool, CodecError> {
+        Ok(self.array_to_array.is_empty()
+            && self.bytes_to_bytes.is_empty()
+            && self.array_to_bytes.is_decode_passthrough(shape)?)
+    }
+
     fn as_subchunking(&self) -> Option<&dyn ArrayToBytesCodecSubchunkingTraits> {
         self.array_to_bytes.as_subchunking().map(|_| self as _)
     }

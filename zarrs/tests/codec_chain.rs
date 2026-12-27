@@ -350,6 +350,33 @@ fn codec_chain_round_trip_bytes() {
 }
 
 #[test]
+fn codec_chain_decode_passthrough() -> Result<(), Box<dyn std::error::Error>> {
+    use zarrs::array::Endianness;
+
+    let shape = [NonZeroU64::new(2).unwrap(); 2];
+    let passthrough = |before, endian, after| {
+        CodecChain::new(before, Arc::new(BytesCodec::new(Some(endian))), after)
+            .with_context(data_type::uint16(), None, &CodecSpecificOptions::default())?
+            .is_decode_passthrough(&shape)
+    };
+    for endian in [Endianness::Little, Endianness::Big] {
+        assert_eq!(passthrough(vec![], endian, vec![])?, endian.is_native());
+    }
+    #[cfg(feature = "transpose")]
+    {
+        use zarrs::array::codec::{TransposeCodec, TransposeOrder};
+        let transpose = Arc::new(TransposeCodec::new(TransposeOrder::new(&[1, 0])?));
+        assert!(!passthrough(vec![transpose], Endianness::native(), vec![])?);
+    }
+    #[cfg(feature = "zstd")]
+    {
+        let zstd = Arc::new(zarrs::array::codec::ZstdCodec::new(1, false));
+        assert!(!passthrough(vec![], Endianness::native(), vec![zstd])?);
+    }
+    Ok(())
+}
+
+#[test]
 fn codec_chain_partial_decoder_uses_decoded_byte_representation_at_cache_boundary() {
     let shape = ChunkShape::from(vec![NonZeroU64::new(4).unwrap()]);
     let data_type = data_type::uint16();
