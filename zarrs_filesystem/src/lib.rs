@@ -117,7 +117,7 @@ fn existing_ancestor(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir_or_current(dir))?.sync_all()
 }
