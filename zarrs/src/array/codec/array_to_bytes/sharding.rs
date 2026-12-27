@@ -167,7 +167,7 @@ impl CodecTraitsV3 for ShardingCodec {
     }
 }
 
-fn calculate_chunks_per_shard(
+pub(in crate::array::codec) fn calculate_chunks_per_shard(
     shard_shape: &[NonZeroU64],
     subchunk_shape: &[NonZeroU64],
 ) -> Result<ChunkShape, CodecError> {
@@ -184,7 +184,7 @@ fn calculate_chunks_per_shard(
 }
 
 /// Return the subchunk grid of a shard, with subchunks straddling the shard boundary clipped to the shard shape.
-fn subchunk_grid(
+pub(in crate::array::codec) fn subchunk_grid(
     shard_shape: &[NonZeroU64],
     subchunk_shape: &[NonZeroU64],
 ) -> Result<RegularBoundedChunkGrid, CodecError> {
@@ -199,7 +199,7 @@ fn num_subchunks(subchunk_grid: &RegularBoundedChunkGrid) -> usize {
     usize::try_from(subchunk_grid.grid_shape().iter().product::<u64>()).unwrap()
 }
 
-fn sharding_index_shape(chunks_per_shard: &[NonZeroU64]) -> ChunkShape {
+pub(in crate::array::codec) fn sharding_index_shape(chunks_per_shard: &[NonZeroU64]) -> ChunkShape {
     let mut index_shape = Vec::with_capacity(chunks_per_shard.len() + 1);
     index_shape.extend(chunks_per_shard);
     index_shape.push(unsafe { NonZeroU64::new_unchecked(2) });
@@ -224,7 +224,7 @@ fn compute_index_encoded_size(
 /// Decode and validate a shard index.
 ///
 /// Returns an error if a subchunk span overflows or overlaps the shard index at the start of the shard.
-fn decode_shard_index(
+pub(in crate::array::codec) fn decode_shard_index(
     encoded_shard_index: &[u8],
     index_shape: &[NonZeroU64],
     index_codecs: &CodecChainBound,
@@ -264,7 +264,7 @@ fn decode_shard_index(
     }
 }
 
-fn get_index_byte_range(
+pub(in crate::array::codec) fn get_index_byte_range(
     index_shape: &[NonZeroU64],
     index_codecs: &CodecChainBound,
     index_location: ShardingIndexLocation,
@@ -277,7 +277,7 @@ fn get_index_byte_range(
     })
 }
 
-fn subchunk_byte_range(
+pub(in crate::array::codec) fn subchunk_byte_range(
     shard_index: Option<&[u64]>,
     subchunk_grid: &RegularBoundedChunkGrid,
     chunk_indices: &[u64],

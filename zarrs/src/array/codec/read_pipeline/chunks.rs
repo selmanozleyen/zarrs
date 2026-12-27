@@ -1,4 +1,5 @@
 //! Fixed-size chunk reads with caller-defined destinations.
+mod shards;
 use super::{ReadSession, Result};
 use crate::array::{
     ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayCodecTraits, ArraySubset,
@@ -13,8 +14,22 @@ use unsafe_cell_slice::UnsafeCellSlice;
 const WHOLE: ByteRange = ByteRange::FromStart(0, None);
 
 /// The consumer for a single stored chunk. All operations run synchronously
-/// on the decode worker except for planning the optional raw window.
+/// on the decode worker except for planning the raw window and shard selections.
 pub trait ChunkSelection: Send + Sized {
+    /// Optionally partition this selection by inner chunk. Combine all
+    /// contributions to a coordinate in one consumer to share a single decode.
+    /// Return `None` to consume the assembled shard. Called on the driver.
+    ///
+    /// # Errors
+    /// Report invalid selections before issuing any reads for this shard.
+    fn split_by_subchunk(
+        &self,
+        _grid: &crate::array::chunk_grid::RegularBoundedChunkGrid,
+        _inner: &ChunkShape,
+    ) -> Result<Option<std::collections::BTreeMap<crate::array::ArrayIndices, Self>>> {
+        Ok(None)
+    }
+
     /// Consume decoded bytes before the worker reuses its buffer.
     /// A missing chunk supplies `None` so the consumer can apply the fill value.
     ///
@@ -53,6 +68,7 @@ pub struct ChunkReader {
     codec: Arc<CodecChainBound>,
     options: CodecOptions,
     keep: usize,
+    coalescing: Option<(u64, u64)>,
 }
 
 impl ChunkReader {
@@ -64,7 +80,16 @@ impl ChunkReader {
             codec,
             options,
             keep,
+            coalescing: None,
         }
+    }
+
+    /// Configure merging of payload ranges for partially selected shards.
+    /// Touching every inner chunk still issues a single whole-shard read.
+    #[must_use]
+    pub fn with_coalescing(mut self, max_gap_bytes: u64, max_coalesced_bytes: u64) -> Self {
+        self.coalescing = Some((max_gap_bytes, max_coalesced_bytes));
+        self
     }
 
     /// Issue one job per storage key and consume results on decode workers.
@@ -98,6 +123,11 @@ impl ChunkReader {
     ) -> Result<()> {
         let size = self.element_size()?;
         let estimate = chunk_byte_len(&shape, size)?;
+        if let Some(plan) = self.plan_shard_read(&shape, &selection)? {
+            return plan
+                .read_shard(session, key, shape, selection, compute, estimate)
+                .await;
+        }
         let raw = self.is_decode_passthrough(&shape)?;
         let mut range = WHOLE;
         if raw

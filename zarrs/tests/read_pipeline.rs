@@ -211,6 +211,73 @@ async fn reduce_compressed_data_on_decode_worker() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[test]
+fn shard_consumer_handles_sparse_and_full_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{collections::BTreeMap, sync::Mutex};
+    use zarrs::array::{ArrayIndices, ChunkShape, chunk_grid::RegularBoundedChunkGrid};
+    struct Take<'a> {
+        wanted: &'a [u64],
+        output: &'a Mutex<[u8; 4]>,
+    }
+    impl ChunkSelection for Take<'_> {
+        fn split_by_subchunk(
+            &self,
+            _: &RegularBoundedChunkGrid,
+            _: &ChunkShape,
+        ) -> Result<Option<BTreeMap<ArrayIndices, Self>>, CodecError> {
+            Ok(Some(
+                self.wanted
+                    .chunks(1)
+                    .map(|wanted| {
+                        (
+                            ArrayIndices::from(wanted),
+                            Self {
+                                wanted,
+                                output: self.output,
+                            },
+                        )
+                    })
+                    .collect(),
+            ))
+        }
+        fn consume_decoded_chunk(self, decoded: Option<&[u8]>) -> Result<(), CodecError> {
+            for &i in self.wanted {
+                self.output.lock().unwrap()[usize::try_from(i).unwrap()] =
+                    decoded.map_or(0, |b| b[1]);
+            }
+            Ok(())
+        }
+    }
+    let store = Arc::new(MemoryStore::new());
+    let array = ArrayBuilder::new(vec![16], vec![8], data_type::uint8(), 0u8)
+        .subchunk_shape(vec![2])
+        .build(store.clone(), "/a")?;
+    array.store_chunk(&[0], &[1u8, 2, 3, 4, 0, 0, 7, 8], &Resources::default())?;
+    let store: SyncReadableStorage = store;
+    let reader = ChunkReader::new(array.codecs_bound(), CodecOptions::default(), 0);
+    let pool = ReadPipeline::new(1, 2, 1)?;
+    for (key, wanted, expected) in [
+        (0, &[0, 2, 3][..], [2, 99, 0, 8]),
+        (0, &[0, 1, 2, 3][..], [2, 4, 0, 8]),
+        (1, &[1, 3][..], [99, 0, 99, 0]),
+    ] {
+        let output = Mutex::new([99; 4]);
+        let request = (
+            array.chunk_key(&[key])?,
+            array.chunk_shape(&[key])?,
+            Take {
+                wanted,
+                output: &output,
+            },
+        );
+        pool.scope(ReadSource::Sync(&store), |s| {
+            block_on(reader.read_chunks(s, vec![request]))
+        })?;
+        assert_eq!(output.into_inner().unwrap(), expected);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "async")]
 #[tokio::test]
 async fn async_error_drains_submitted_decodes() -> Result<(), CodecError> {
