@@ -810,22 +810,19 @@ impl<'a> ArrayBytesFixedDisjointView<'a> {
     /// source must be empty and only the position count is checked.
     pub fn gather_elements_from_slice(
         &mut self,
-        mut positions: impl ExactSizeIterator<Item = u64>,
+        mut positions: impl Iterator<Item = u64>,
         bytes: &[u8],
     ) -> Result<(), CodecError> {
-        if positions.len() as u64 != self.num_elements {
-            return Err(InvalidNumberOfElementsError::new(
-                positions.len() as u64,
-                self.num_elements,
-            )
-            .into());
-        }
         let size = self.data_type_size;
         let count = bytes.len().checked_div(size).unwrap_or(0);
         if count * size != bytes.len() {
             return Err(InvalidBytesLengthError::new(bytes.len(), count * size).into());
         }
         if size == 0 || self.num_elements == 0 {
+            let count = positions.count() as u64;
+            if count != self.num_elements {
+                return Err(InvalidNumberOfElementsError::new(count, self.num_elements).into());
+            }
             return Ok(());
         }
         let length = self.contiguous_bytes_len();
@@ -846,6 +843,9 @@ impl<'a> ArrayBytesFixedDisjointView<'a> {
                 }
             }
         });
+        if positions.next().is_some() {
+            return Err(CodecError::Other("too many source positions".into()));
+        }
         Ok(())
     }
 
