@@ -113,6 +113,104 @@ async fn native_read_on_current_thread_runtime() -> Result<(), CodecError> {
     Ok(())
 }
 
+use zarrs::array::{
+    ArrayBuilder, ArraySubset, CodecOptions, Resources,
+    codec::read_pipeline::{ChunkReader, ChunkSelection},
+    data_type,
+};
+
+#[test]
+fn borrow_a_chunk_for_two_slices() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(MemoryStore::new());
+    let array =
+        ArrayBuilder::new(vec![8], vec![8], data_type::uint8(), 0u8).build(store.clone(), "/a")?;
+    array.store_chunk(&[0], &[0u8, 1, 2, 3, 4, 5, 6, 7], &Resources::default())?;
+    let store: SyncReadableStorage = store;
+    let mut out = [0u8; 4];
+    let consume = |decoded: Option<&[u8]>| {
+        let bytes = decoded.unwrap();
+        out[..2].copy_from_slice(&bytes[1..3]);
+        out[2..].copy_from_slice(&bytes[5..7]);
+        Ok(())
+    };
+    let reader = ChunkReader::new(array.codecs_bound(), CodecOptions::default(), 0);
+    let request = (array.chunk_key(&[0])?, array.chunk_shape(&[0])?, consume);
+    ReadPipeline::new(1, 1, 16)?.scope(ReadSource::Sync(&store), |s| {
+        block_on(reader.read_chunks(s, vec![request]))
+    })?;
+    assert_eq!(out, [1, 2, 5, 6]);
+    Ok(())
+}
+
+#[test]
+fn raw_window_and_missing_value() -> Result<(), Box<dyn std::error::Error>> {
+    struct Window<'a>(&'a mut [u8; 2]);
+    impl ChunkSelection for Window<'_> {
+        fn raw_read_window(&mut self) -> Option<ArraySubset> {
+            ArraySubset::new_with_start_shape(vec![1], vec![2]).ok()
+        }
+        fn consume_decoded_chunk(self, decoded: Option<&[u8]>) -> Result<(), CodecError> {
+            self.0.copy_from_slice(decoded.unwrap_or(&[42, 42]));
+            Ok(())
+        }
+    }
+    let store = Arc::new(MemoryStore::new());
+    let array =
+        ArrayBuilder::new(vec![8], vec![4], data_type::uint8(), 42u8).build(store.clone(), "/a")?;
+    array.store_chunk(&[0], &[1u8, 2, 3, 4], &Resources::default())?;
+    let store: SyncReadableStorage = store;
+    let mut a = [0u8; 2];
+    let mut b = [0u8; 2];
+    let requests = vec![
+        (
+            array.chunk_key(&[0])?,
+            array.chunk_shape(&[0])?,
+            Window(&mut a),
+        ),
+        (
+            array.chunk_key(&[1])?,
+            array.chunk_shape(&[1])?,
+            Window(&mut b),
+        ),
+    ];
+    let reader = ChunkReader::new(array.codecs_bound(), CodecOptions::default(), 0);
+    ReadPipeline::new(2, 2, 1)?.scope(ReadSource::Sync(&store), |s| {
+        block_on(reader.read_chunks(s, requests))
+    })?;
+    assert_eq!(a, [2, 3]);
+    assert_eq!(b, [42, 42]);
+    Ok(())
+}
+
+#[cfg(all(feature = "async", feature = "zstd"))]
+#[tokio::test]
+async fn reduce_compressed_data_on_decode_worker() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(MemoryStore::new());
+    let array = ArrayBuilder::new(vec![4], vec![4], data_type::uint8(), 0u8)
+        .bytes_to_bytes_codecs(vec![Arc::new(zarrs::array::codec::ZstdCodec::new(
+            1, false,
+        ))])
+        .build(store.clone(), "/a")?;
+    array.store_chunk(&[0], &[1u8, 2, 3, 4], &Resources::default())?;
+    let store: zarrs::storage::AsyncReadableStorage = store;
+    let reader = ChunkReader::new(array.codecs_bound(), CodecOptions::default(), 4);
+    let request = (
+        array.chunk_key(&[0])?,
+        array.chunk_shape(&[0])?,
+        |decoded: Option<&[u8]>| {
+            assert_eq!(decoded.unwrap().iter().sum::<u8>(), 10);
+            Ok(())
+        },
+    );
+    let pipeline = ReadPipeline::new(2, 1, 16)?;
+    pipeline
+        .run_async(&store, async move |s| {
+            reader.read_chunks(s, vec![request]).await
+        })
+        .await?;
+    Ok(())
+}
+
 #[cfg(feature = "async")]
 #[tokio::test]
 async fn async_error_drains_submitted_decodes() -> Result<(), CodecError> {

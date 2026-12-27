@@ -118,6 +118,16 @@ pub enum ReadSource<'a> {
     Async(&'a AsyncReadableStorage),
 }
 
+impl ReadSource<'_> {
+    fn supports_get_partial(self) -> bool {
+        match self {
+            Self::Sync(store) => store.supports_get_partial(),
+            #[cfg(feature = "async")]
+            Self::Async(store) => store.supports_get_partial(),
+        }
+    }
+}
+
 impl ReadPipeline {
     /// Set independent reader and decoder capacities and a byte budget per batch.
     /// A single over-budget read may proceed alone. Unknown lengths are estimated.
@@ -375,3 +385,6 @@ impl ReadBlock {
         self.size
     }
 }
+
+mod chunks;
+pub use chunks::{ChunkReader, ChunkSelection};
