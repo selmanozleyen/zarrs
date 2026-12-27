@@ -143,6 +143,14 @@ impl ArrayToBytesCodecTraits for CountingCodec<dyn ArrayToBytesCodecTraits> {
         options: &CodecOptions,
         resources: &ComputeResources,
     ) -> Result<ArrayBytes<'a>, CodecError> {
+        // A rectangular selection can cover a whole nested subchunk. The sharding
+        // codec then skips partial decoder construction and calls decode directly.
+        self.counts.decoders.fetch_add(1, Ordering::SeqCst);
+        self.counts
+            .batch_sizes
+            .lock()
+            .unwrap()
+            .push(shape.iter().map(|n| n.get()).product());
         self.inner.decode(bytes, shape, options, resources)
     }
     fn partial_decoder(
@@ -297,8 +305,10 @@ fn fixture(variable: bool, nested: bool, index_location: ShardingIndexLocation) 
     }
 }
 
-fn selections(nested: bool) -> Vec<(Vec<Vec<u64>>, Vec<u64>)> {
-    vec![
+fn selections(nested: bool) -> impl Iterator<Item = (Box<dyn Indexer>, Vec<u64>)> {
+    use crate::array::OrthogonalIndex::{Indices, Range};
+    use crate::array::OrthogonalIndexer;
+    let points: Vec<(Vec<Vec<u64>>, Vec<u64>)> = vec![
         (
             vec![
                 vec![3, 3],
@@ -323,7 +333,37 @@ fn selections(nested: bool) -> Vec<(Vec<Vec<u64>>, Vec<u64>)> {
         ),
         (vec![vec![0, 0], vec![1, 1], vec![0, 0]], vec![]),
         (vec![], vec![]),
-    ]
+    ];
+    let orthogonal = [
+        (
+            OrthogonalIndexer::new([Indices([3, 0, 3].into()), Range(1..4)]),
+            if nested {
+                vec![1, 1, 2, 2, 2]
+            } else {
+                vec![2, 2, 4]
+            },
+        ),
+        (
+            OrthogonalIndexer::new([Range(0..4), Indices([3, 0, 3].into())]),
+            if nested {
+                vec![1, 1, 2, 2, 2, 2]
+            } else {
+                vec![2, 4, 4]
+            },
+        ),
+        (
+            OrthogonalIndexer::new([Indices([3, 2, 3].into()), Indices([3, 2].into())]),
+            if nested { vec![1, 1, 2, 2] } else { vec![6] },
+        ),
+    ];
+    points
+        .into_iter()
+        .map(|(i, s)| (Box::new(i) as Box<dyn Indexer>, s))
+        .chain(
+            orthogonal
+                .into_iter()
+                .map(|(i, s)| (Box::new(i) as Box<dyn Indexer>, s)),
+        )
 }
 
 /// Every (variable, nested, index location, concurrency, absent) combination.
@@ -478,20 +518,21 @@ fn sharding_indexer_batches() {
         for (indices, sizes) in selections(nested) {
             counts.reset();
             let sizes = if absent { vec![] } else { sizes };
-            let expected = expected(&fixture, &indices, absent);
+            let points: Vec<_> = indices.iter_indices().map(|p| p.to_vec()).collect();
+            let expected = expected(&fixture, &points, absent);
             assert_eq!(
                 decoder
-                    .partial_decode(&indices, &options, &resources)
+                    .partial_decode(indices.as_ref(), &options, &resources)
                     .unwrap(),
                 expected
             );
             counts.check(&sizes);
             for strided in [false, true].into_iter().filter(|_| !variable) {
                 counts.reset();
-                let (mut output, output_shape, subset) = output_case(indices.len(), strided);
+                let (mut output, output_shape, subset) = output_case(points.len(), strided);
                 decoder
                     .partial_decode_into(
-                        &indices,
+                        indices.as_ref(),
                         &mut ArrayBytesTarget::Fixed(fixed_view(
                             &mut output,
                             &output_shape,
@@ -564,10 +605,11 @@ async fn async_sharding_indexer_batches() {
         for (indices, sizes) in selections(nested) {
             counts.reset();
             let sizes = if absent { vec![] } else { sizes };
-            let expected = expected(&fixture, &indices, absent);
+            let points: Vec<_> = indices.iter_indices().map(|p| p.to_vec()).collect();
+            let expected = expected(&fixture, &points, absent);
             assert_eq!(
                 decoder
-                    .partial_decode(&indices, &options, &resources)
+                    .partial_decode(indices.as_ref(), &options, &resources)
                     .await
                     .unwrap(),
                 expected
@@ -581,10 +623,10 @@ async fn async_sharding_indexer_batches() {
             }
             for strided in [false, true].into_iter().filter(|_| !variable) {
                 counts.reset();
-                let (mut output, output_shape, subset) = output_case(indices.len(), strided);
+                let (mut output, output_shape, subset) = output_case(points.len(), strided);
                 decoder
                     .partial_decode_into(
-                        &indices,
+                        indices.as_ref(),
                         &mut ArrayBytesTarget::Fixed(fixed_view(
                             &mut output,
                             &output_shape,
@@ -679,4 +721,54 @@ fn group_indices_by_subchunk_rejects_invalid_custom_indexer_without_panicking() 
         coords: vec![ArrayIndices::from([0].as_slice())],
     };
     assert!(group_indices_by_subchunk(&grid, &subchunk_shape, &wrong_dim).is_err());
+}
+
+#[test]
+fn sharding_groups_orthogonal_axes_without_expanding_rows_or_columns() {
+    use crate::array::OrthogonalIndex::{Indices, Range};
+    use crate::array::OrthogonalIndexer;
+
+    let shape = [1024, 2048].map(|n| NonZeroU64::new(n).unwrap());
+    let grid = RegularBoundedChunkGrid::new(vec![8192, 2048], shape.to_vec()).unwrap();
+    let rows = OrthogonalIndexer::new([Indices((0..8192).step_by(2).collect()), Range(0..2048)]);
+    let groups = group_reads_by_subchunk(&grid, &shape, &rows).unwrap();
+    assert_eq!(groups.len(), 8);
+    for (_, group) in groups {
+        let local = group.local_indexer().as_orthogonal_indexer().unwrap();
+        assert_eq!(local.output_shape(), [512, 2048]);
+        assert_eq!(group.into_output_positions().iter_output_runs().count(), 1);
+    }
+    let repeated = OrthogonalIndexer::new([Indices([1, 2, 1025, 1].into()), Range(0..2048)]);
+    let mut groups = group_reads_by_subchunk(&grid, &shape, &repeated).unwrap();
+    assert_eq!(groups.len(), 2);
+    let (first, group) = groups.next().unwrap();
+    assert_eq!(first, 0);
+    assert_eq!(group.local_indexer().output_shape(), [3, 2048]);
+    assert!(
+        group
+            .into_output_positions()
+            .iter_output_runs()
+            .eq([(0, 4096), (6144, 2048)])
+    );
+    let (second, group) = groups.next().unwrap();
+    assert_eq!(second, 1);
+    assert!(
+        group
+            .into_output_positions()
+            .iter_output_runs()
+            .eq([(4096, 2048)])
+    );
+
+    let columns = [2, 10, 14, 24];
+    let cols = OrthogonalIndexer::new([Range(0..8192), Indices(columns.into())]);
+    let groups = group_reads_by_subchunk(&grid, &shape, &cols).unwrap();
+    assert_eq!(groups.len(), 8);
+    for (_, group) in groups {
+        let local = group.local_indexer().as_orthogonal_indexer().unwrap();
+        let Indices(view) = &local.indices()[1] else {
+            panic!("expected column indices");
+        };
+        assert!(view.iter().eq(columns));
+        assert_eq!(group.into_output_positions().iter_output_runs().count(), 1);
+    }
 }

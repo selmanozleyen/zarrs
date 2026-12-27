@@ -26,6 +26,8 @@
 //! # let configuration: RegularBoundedChunkGridConfiguration = serde_json::from_str(JSON).unwrap();
 //! ```
 
+mod orthogonal;
+
 use std::num::NonZeroU64;
 use std::sync::Arc;
 

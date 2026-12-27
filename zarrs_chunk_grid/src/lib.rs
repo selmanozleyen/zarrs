@@ -15,6 +15,9 @@ pub use array_subset_traits::ArraySubsetTraits;
 mod array_subset;
 pub use array_subset::{ArraySubset, ArraySubsetError};
 
+mod orthogonal_indexer;
+pub use orthogonal_indexer::{OrthogonalIndex, OrthogonalIndexer, OrthogonalIndices};
+
 mod indexer;
 pub use indexer::{Indexer, IndexerError, IndexerIterator};
 
