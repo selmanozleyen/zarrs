@@ -167,6 +167,71 @@ impl CodecTraitsV3 for ShardingCodec {
     }
 }
 
+/// A decoded index for a specific shard. It retains neither storage nor payload bytes.
+#[derive(Debug)]
+pub struct DecodedShardIndex {
+    grid: RegularBoundedChunkGrid,
+    entries: Vec<u64>,
+}
+
+impl DecodedShardIndex {
+    /// The encoded subchunk range, or `None` if unwritten.
+    ///
+    /// # Errors
+    /// Returns an error for coordinates outside the shard.
+    pub fn subchunk_byte_range(
+        &self,
+        coordinates: &[u64],
+    ) -> Result<Option<ByteRange>, CodecError> {
+        subchunk_byte_range(Some(&self.entries), &self.grid, coordinates)
+    }
+}
+
+impl ShardingCodecBound {
+    /// The request for the encoded index, independent of the I/O implementation.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid shape or unsized index.
+    pub fn index_byte_range(&self, shape: &[NonZeroU64]) -> Result<ByteRange, CodecError> {
+        let grid = calculate_chunks_per_shard(shape, self.subchunk_shape())?;
+        get_index_byte_range(
+            &sharding_index_shape(&grid),
+            self.index_codecs(),
+            self.index_location(),
+        )
+    }
+
+    /// Validate and decode only the bytes obtained from [`Self::index_byte_range`].
+    ///
+    /// # Errors
+    /// Returns an error for an invalid shape, codec failure or invalid index.
+    pub fn decode_index_bytes(
+        &self,
+        shape: &[NonZeroU64],
+        encoded: &[u8],
+        options: &CodecOptions,
+        resources: &ComputeResources,
+    ) -> Result<DecodedShardIndex, CodecError> {
+        let counts = calculate_chunks_per_shard(shape, self.subchunk_shape())?;
+        let index_shape = sharding_index_shape(&counts);
+        if encoded.len() as u64 != compute_index_encoded_size(self.index_codecs(), &index_shape)? {
+            return Err(CodecError::Other(
+                "incorrect encoded shard index length".into(),
+            ));
+        }
+        let entries = decode_shard_index(
+            encoded,
+            &index_shape,
+            self.index_codecs(),
+            self.index_location(),
+            options,
+            resources,
+        )?;
+        let grid = subchunk_grid(shape, self.subchunk_shape())?;
+        Ok(DecodedShardIndex { grid, entries })
+    }
+}
+
 fn calculate_chunks_per_shard(
     shard_shape: &[NonZeroU64],
     subchunk_shape: &[NonZeroU64],
@@ -896,6 +961,56 @@ mod tests {
             &CodecOptions::default(),
             &ComputeResources::default(),
         )
+    }
+
+    #[test]
+    fn decode_detached_index() {
+        for location in [ShardingIndexLocation::Start, ShardingIndexLocation::End] {
+            let codec = Arc::new(
+                ShardingCodecBuilder::new(vec![NonZeroU64::MIN], &data_type::uint16())
+                    .index_location(location)
+                    .index_bytes_to_bytes_codecs(vec![])
+                    .build(),
+            )
+            .with_context(
+                data_type::uint16(),
+                Some(FillValue::from(0u16)),
+                &CodecSpecificOptions::default(),
+            )
+            .unwrap();
+            let shard = codec.as_any().downcast_ref::<ShardingCodecBound>().unwrap();
+            let shape = [NonZeroU64::new(2).unwrap()];
+            let start = location == ShardingIndexLocation::Start;
+            let at = if start { 32 } else { 0 };
+            assert_eq!(
+                shard.index_byte_range(&shape).unwrap(),
+                if start {
+                    ByteRange::FromStart(0, Some(32))
+                } else {
+                    ByteRange::Suffix(32)
+                }
+            );
+            let bytes: Vec<_> = [at, 2, u64::MAX, u64::MAX]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            let decode = |bytes: &[u8]| {
+                shard.decode_index_bytes(
+                    &shape,
+                    bytes,
+                    &CodecOptions::default(),
+                    &ComputeResources::default(),
+                )
+            };
+            assert!(decode(&bytes[1..]).is_err());
+            let index = decode(&bytes).unwrap();
+            assert_eq!(
+                index.subchunk_byte_range(&[0]).unwrap(),
+                Some(ByteRange::FromStart(at, Some(2)))
+            );
+            assert_eq!(index.subchunk_byte_range(&[1]).unwrap(), None);
+            assert!(index.subchunk_byte_range(&[2]).is_err());
+        }
     }
 
     #[test]
