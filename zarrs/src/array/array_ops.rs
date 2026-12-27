@@ -216,9 +216,10 @@ pub(crate) fn fill_value_bytes(
 
 /// Return the element order of the elements selected by `indexer` on an array with `order`.
 ///
-/// Only array subsets have a multidimensional output shape with an element order, so the elements of other indexers are in C order.
+/// Orthogonal selections keep C order even when their axes happen to form a rectangle.
+/// Ordinary array subsets retain the requested element order.
 fn indexer_element_order(indexer: &dyn Indexer, order: ElementOrder) -> ElementOrder {
-    if indexer.as_array_subset().is_some() {
+    if indexer.as_array_subset().is_some() && indexer.as_orthogonal_indexer().is_none() {
         order
     } else {
         ElementOrder::C

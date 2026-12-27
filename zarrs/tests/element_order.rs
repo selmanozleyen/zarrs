@@ -1369,3 +1369,47 @@ mod async_reads {
         }
     }
 }
+
+#[test]
+fn orthogonal_order_is_independent_of_consecutive_indices() {
+    use zarrs::array::{
+        OrthogonalIndex::{Indices, Range},
+        OrthogonalIndexer,
+    };
+
+    let array = ArrayBuilder::new(vec![3, 2], vec![3, 2], data_type::uint8(), 0u8)
+        .build(Arc::new(MemoryStore::new()), "/data")
+        .unwrap();
+    let resources = Resources::default();
+    let f = array.with_element_order(ElementOrder::F);
+    for last in [1u64, 2] {
+        let rows = OrthogonalIndexer::new([Indices([0, last].into()), Range(0..2)]);
+        array
+            .store_chunk(&[0, 0], &[1u8, 2, 3, 4, 5, 6], &resources)
+            .unwrap();
+        let data = f
+            .retrieve_partial_chunk::<Vec<u8>>(&[0, 0], &rows, &resources)
+            .unwrap();
+        assert_eq!(
+            data,
+            if last == 1 {
+                [1, 2, 3, 4]
+            } else {
+                [1, 2, 5, 6]
+            }
+        );
+        f.store_partial_chunk(&[0, 0], &rows, &[7u8, 8, 9, 10], &resources)
+            .unwrap();
+        let data = array
+            .retrieve_chunk::<Vec<u8>>(&[0, 0], &resources)
+            .unwrap();
+        assert_eq!(
+            data,
+            if last == 1 {
+                [7, 8, 9, 10, 5, 6]
+            } else {
+                [7, 8, 3, 4, 9, 10]
+            }
+        );
+    }
+}

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add `OrthogonalIndexer`, `OrthogonalIndex` and `Indexer::as_orthogonal_indexer` for independent selections along each dimension
 - Add `ChunkGridCreateError` for chunk grid creation and configuration failures
 - Add `IncompatibleDimensionError`
 - Add `unravel_index`, which returns `None` for a shape with a zero-sized dimension

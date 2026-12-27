@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::array_subset_traits::inbounds_start_shape;
 use crate::{
     ArrayIndices, ArrayShape, ArraySubsetTraits, IncompatibleDimensionalityError, MaybeSend,
-    MaybeSync, ravel_indices,
+    MaybeSync, OrthogonalIndexer, ravel_indices,
 };
 
 /// An incompatible indexer and array shape error.
@@ -167,6 +167,14 @@ pub trait Indexer: MaybeSend + MaybeSync {
         None
     }
 
+    /// Return an equivalent orthogonal selection, if available.
+    ///
+    /// The selection must have the same output shape, order and multiplicity.
+    /// This lets chunk grids partition each dimension independently.
+    fn as_orthogonal_indexer(&self) -> Option<&OrthogonalIndexer> {
+        None
+    }
+
     /// Returns true if the indexer references every element of an array with `array_shape` exactly once, in C order.
     ///
     /// The indexer is then equivalent to the whole array, so callers may use bytes for the indexer as the bytes of the whole array.
@@ -240,6 +248,10 @@ impl<T: Indexer> Indexer for &T {
 
     fn as_array_subset(&self) -> Option<&dyn ArraySubsetTraits> {
         (**self).as_array_subset()
+    }
+
+    fn as_orthogonal_indexer(&self) -> Option<&OrthogonalIndexer> {
+        (**self).as_orthogonal_indexer()
     }
 
     fn covers_array(&self, array_shape: &[u64]) -> bool {
