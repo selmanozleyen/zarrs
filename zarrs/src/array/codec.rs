@@ -15,6 +15,8 @@
 pub mod array_to_array;
 pub mod array_to_bytes;
 pub mod bytes_to_bytes;
+#[cfg(all(feature = "read-pipeline", not(target_arch = "wasm32")))]
+pub mod read_pipeline;
 
 use std::sync::Arc;
 

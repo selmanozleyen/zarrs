@@ -32,6 +32,7 @@ zlib = ["dep:flate2"] # Enable the zlib codec
 zstd = ["dep:zstd"] # Enable the zstd codec
 ndarray = ["dep:ndarray"] # Adds ndarray utility functions to Array
 dlpack =["dep:dlpark"] # Adds DLPack interoperability to Tensor
+read-pipeline = ["dep:futures", "dep:tokio"] # Independent I/O and decode capacity
 async = ["dep:async-generic", "dep:futures", "maybe_send_sync/async_trait", "zarrs_storage/async", "zarrs_storage_transformer/async", "zarrs_codec/async"] # Enable experimental async API
 jiff = ["dep:jiff"] # Adds support for jiff time array elements
 chrono = ["dep:chrono"] # Adds support for chrono time array elements
@@ -56,6 +57,7 @@ crate-type = ["lib"]
 bench = false
 
 [dependencies]
+tokio = { version = "1.34.0", default-features = false, features = ["sync"], optional = true }
 bytemuck = { version = "1.14.0", features = ["extern_crate_alloc", "must_cast", "min_const_generics"] }
 bytes.workspace = true
 bzip2 = { version = "0.6.1", optional = true }
