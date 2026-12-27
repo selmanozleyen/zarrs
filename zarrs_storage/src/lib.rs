@@ -34,8 +34,10 @@ pub mod sync_prelude;
 
 mod node_name;
 mod node_path;
+pub mod read_into;
 pub mod storage_adapter;
 mod storage_handle;
+pub use read_into::ReadIntoBuffers;
 mod storage_sync;
 mod storage_value_io;
 pub mod store;

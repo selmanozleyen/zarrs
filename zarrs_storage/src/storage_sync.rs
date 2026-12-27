@@ -43,6 +43,11 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
         }
     }
 
+    /// Optional positioned reads directly into caller-owned storage.
+    fn as_direct_reader(&self) -> Option<&dyn crate::read_into::DirectReader> {
+        None
+    }
+
     /// Retrieve partial bytes from a list of byte ranges for a store key.
     ///
     /// Returns [`None`] if the key is not found.

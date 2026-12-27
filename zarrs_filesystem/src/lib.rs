@@ -20,6 +20,8 @@ mod flush;
 mod staging;
 use flush::FlushState;
 use lru::LruCache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod read_into;
 use positioned_io::{RandomAccessFile, ReadAt, WriteAt};
 use staging::StagingFile;
 use std::fs::OpenOptions;
@@ -115,7 +117,7 @@ fn existing_ancestor(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir_or_current(dir))?.sync_all()
 }
@@ -218,6 +220,9 @@ impl FilesystemStoreOptions {
 /// A cached open file handle and its size at open time.
 #[derive(Debug)]
 struct CachedFile {
+    // Owned by `file` for exactly the lifetime of this handle.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fd: std::os::fd::RawFd,
     file: RandomAccessFile,
     size: u64,
 }
@@ -385,7 +390,7 @@ impl SyncFilesystemStore {
             }
         }
 
-        let file = match RandomAccessFile::open(self.key_to_fspath(key)) {
+        let file = match std::fs::File::open(self.key_to_fspath(key)) {
             Ok(file) => file,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::NotFound {
@@ -394,9 +399,17 @@ impl SyncFilesystemStore {
                 return Err(err.into());
             }
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let file = RandomAccessFile::try_new(file)?;
         let size = positioned_io::Size::size(&file)?
             .ok_or_else(|| StorageError::Other("Could not determine file size".to_string()))?;
-        let handle = Arc::new(CachedFile { file, size });
+        let handle = Arc::new(CachedFile {
+            file,
+            size,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            fd,
+        });
 
         if let Some(cache) = &self.inner.handle_cache {
             lock(cache).put(key.clone(), handle.clone());
@@ -642,7 +655,40 @@ fn read_range(
     Ok(Bytes::from(buffer))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+// SAFETY: read_vectored only advances by completed reads into the original buffers.
+unsafe impl zarrs_storage::read_into::DirectReader for SyncFilesystemStore {
+    fn read_into(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        output: &mut zarrs_storage::ReadIntoBuffers<'_, '_>,
+    ) -> Result<Option<u64>, StorageError> {
+        if self.as_direct_reader().is_none() {
+            return Err(StorageError::Unsupported("unaligned direct I/O".into()));
+        }
+        let Some(handle) = self.open_or_cached(key)? else {
+            return Ok(None);
+        };
+        let range = ByteRange::FromStart(offset, Some(output.remaining() as u64));
+        if range.checked_range(handle.size).is_none() {
+            return Err(InvalidByteRangeError::new(range, handle.size).into());
+        }
+        read_into::read_vectored(handle.fd, output, offset)?;
+        Ok(Some(handle.size))
+    }
+}
+
 impl SyncReadableStorageTraits for SyncFilesystemStore {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn as_direct_reader(&self) -> Option<&dyn zarrs_storage::read_into::DirectReader> {
+        if cfg!(target_os = "linux") && self.inner.options.direct_io {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
     fn get_partial(
         &self,
         key: &StoreKey,
@@ -834,6 +880,32 @@ mod tests {
     use std::error::Error;
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn read_into_disjoint_slices() {
+        use std::mem::MaybeUninit;
+        use zarrs_storage::ReadIntoBuffers;
+        let path = tempfile::TempDir::new().unwrap();
+        let store = SyncFilesystemStore::new(path.path()).unwrap();
+        let key = StoreKey::new("x").unwrap();
+        let reader = store.as_direct_reader().unwrap();
+        let mut a = [MaybeUninit::uninit(); 2];
+        let mut b = [MaybeUninit::uninit(); 2];
+        let mut dst = [&mut a[..], &mut b[..]];
+        let mut output = ReadIntoBuffers::with_gaps(&mut dst, &[0, 2]).with_max_read_gap(2);
+        assert!(reader.read_into(&key, 1, &mut output).unwrap().is_none());
+        store.set(&key, vec![0, 1, 2, 3, 4, 5, 6].into()).unwrap();
+        assert!(reader.read_into(&key, 2, &mut output).is_err());
+        assert_eq!(output.consumed(), 0);
+        assert_eq!(reader.read_into(&key, 1, &mut output).unwrap(), Some(7));
+        assert!(output.is_full());
+        // SAFETY: the cursor confirmed both output slices are initialised.
+        unsafe {
+            assert_eq!(a.map(|x| x.assume_init()), [1, 2]);
+            assert_eq!(b.map(|x| x.assume_init()), [5, 6]);
+        }
+    }
 
     #[test]
     fn poisoned_handle_cache_lock_is_recovered() {
