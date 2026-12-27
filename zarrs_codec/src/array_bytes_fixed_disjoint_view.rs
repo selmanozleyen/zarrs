@@ -797,6 +797,58 @@ impl<'a> ArrayBytesFixedDisjointView<'a> {
         })
     }
 
+    /// Gather elements from `bytes` into the view in C order.
+    ///
+    /// Each position indexes a source element, in units of the view's data type size.
+    /// Positions may repeat and need not be sorted. This is the gather counterpart of
+    /// [`copy_elements_from_slice`](Self::copy_elements_from_slice).
+    ///
+    /// # Errors
+    /// Returns a [`CodecError`] if the position count differs from the view's element
+    /// count, the source contains a partial element, or a position is out of bounds.
+    /// An error may leave the view partially written. For zero-sized elements the
+    /// source must be empty and only the position count is checked.
+    pub fn gather_elements_from_slice(
+        &mut self,
+        mut positions: impl ExactSizeIterator<Item = u64>,
+        bytes: &[u8],
+    ) -> Result<(), CodecError> {
+        if positions.len() as u64 != self.num_elements {
+            return Err(InvalidNumberOfElementsError::new(
+                positions.len() as u64,
+                self.num_elements,
+            )
+            .into());
+        }
+        let size = self.data_type_size;
+        let count = bytes.len().checked_div(size).unwrap_or(0);
+        if count * size != bytes.len() {
+            return Err(InvalidBytesLengthError::new(bytes.len(), count * size).into());
+        }
+        if size == 0 || self.num_elements == 0 {
+            return Ok(());
+        }
+        let length = self.contiguous_bytes_len();
+        with_small_len!(size, |size| {
+            for (index, _) in &self.runs {
+                // SAFETY: each region belongs to the view and is written only here.
+                let region = unsafe { self.region_mut(index, length) };
+                for dst in region.chunks_exact_mut(size) {
+                    let pos = positions
+                        .next()
+                        .ok_or_else(|| CodecError::Other("too few source positions".into()))?;
+                    let start = usize::try_from(pos)
+                        .ok()
+                        .filter(|&p| p < count)
+                        .ok_or_else(|| IndexerError::new_oob(vec![pos], vec![count as u64]))?
+                        * size;
+                    write_copy_of_slice(dst, &bytes[start..start + size]);
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// Copy elements into the view at `positions`.
     ///
     /// Element `i` of `bytes` is written to element `positions[i]` of the view, where positions index the elements of the view in C order.
@@ -1717,6 +1769,88 @@ mod tests {
             assert_eq!(reshaped.num_elements(), 0);
         }
         assert_eq!(bytes, vec![7u8; 18]);
+    }
+
+    #[test]
+    fn gather_elements_into_disjoint_views() {
+        for size in [1, 2, 3, 4, 8, 16, 24] {
+            let source = (0..3 * size)
+                .map(|i| u8::try_from(i).unwrap())
+                .collect::<Vec<_>>();
+            for stride in [1, 2] {
+                let mut out = vec![255u8; 9 * size];
+                // SAFETY: this is the only view and its stride is positive.
+                let mut view = unsafe {
+                    ArrayBytesFixedDisjointView::new_strided(
+                        UnsafeCellSlice::new(&mut out),
+                        size,
+                        1,
+                        &[4],
+                        &[stride],
+                    )
+                }
+                .unwrap();
+                view.gather_elements_from_slice([2, 0, 2, 1].into_iter(), &source)
+                    .unwrap();
+                let mut expected = vec![255u8; out.len()];
+                for (i, p) in [2, 0, 2, 1].into_iter().enumerate() {
+                    let start = (1 + i * usize::try_from(stride).unwrap()) * size;
+                    expected[start..start + size].copy_from_slice(&source[p * size..][..size]);
+                }
+                assert_eq!(out, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn gather_element_validation() {
+        let mut out = [0u8; 4];
+        // SAFETY: each view has unit stride and is used exclusively.
+        unsafe {
+            let mut view = ArrayBytesFixedDisjointView::new_strided(
+                UnsafeCellSlice::new(&mut out),
+                2,
+                0,
+                &[2],
+                &[1],
+            )
+            .unwrap();
+            for positions in [vec![0], vec![0, 1, 0], vec![0, 2], vec![u64::MAX, 0]] {
+                assert!(
+                    view.gather_elements_from_slice(positions.into_iter(), &[0; 4])
+                        .is_err()
+                );
+            }
+            assert!(
+                view.gather_elements_from_slice([0, 0].into_iter(), &[0; 3])
+                    .is_err()
+            );
+            let mut empty = ArrayBytesFixedDisjointView::new_strided(
+                UnsafeCellSlice::new(&mut out),
+                2,
+                0,
+                &[0],
+                &[1],
+            )
+            .unwrap();
+            empty
+                .gather_elements_from_slice(std::iter::empty(), &[])
+                .unwrap();
+            let mut zero = ArrayBytesFixedDisjointView::new_strided(
+                UnsafeCellSlice::new(&mut out),
+                0,
+                0,
+                &[2],
+                &[1],
+            )
+            .unwrap();
+            zero.gather_elements_from_slice([3, 0].into_iter(), &[])
+                .unwrap();
+            assert!(
+                zero.gather_elements_from_slice([3, 0].into_iter(), &[1])
+                    .is_err()
+            );
+        }
     }
 
     #[test]

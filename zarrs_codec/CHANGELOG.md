@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add `ArrayBytesFixedDisjointView::gather_elements_from_slice` to gather indexed elements directly into a view
 - Name shared `Arc<dyn ...Traits>` codec and partial codec handles with type aliases such as `BytesToBytesCodec` and `SyncArrayPartialDecoder`
 - Expose `CodecChain` and `CodecChainBound` from `zarrs_codec`, retaining the existing `zarrs` re-exports
 - Add `read_decoded_bytes_into` for exact-length streaming decoding, stopping after the first extra decoded byte
