@@ -9,8 +9,16 @@ use std::mem::MaybeUninit;
 /// Implementors must never replace the cursor, deinitialise any bytes or retain
 /// pointers after returning, even on failure. Only advance past initialised bytes.
 pub unsafe trait DirectReader: MaybeSend + MaybeSync {
-    /// Fill the cursor starting at `offset`, returning the total value size or
-    /// `None` if missing. The caller must check [`ReadIntoBuffers::is_full`].
+    /// Open one value for concurrent positioned reads, or return `None` if missing.
+    ///
+    /// # Errors
+    /// Returns an error if the value cannot be opened.
+    fn open_read(
+        &self,
+        key: &StoreKey,
+    ) -> Result<Option<std::sync::Arc<dyn DirectReadHandle>>, StorageError>;
+
+    /// Read once, returning the value size or `None` for a missing key.
     ///
     /// # Errors
     /// Returns an error on I/O failure or an invalid range.
@@ -19,7 +27,32 @@ pub unsafe trait DirectReader: MaybeSend + MaybeSync {
         key: &StoreKey,
         offset: u64,
         output: &mut ReadIntoBuffers<'_, '_>,
-    ) -> Result<Option<u64>, StorageError>;
+    ) -> Result<Option<u64>, StorageError> {
+        let Some(handle) = self.open_read(key)? else {
+            return Ok(None);
+        };
+        handle.read_into(offset, output)?;
+        Ok(Some(handle.size()))
+    }
+}
+
+/// Positioned reads from one open value. The caller must not race a write to this key.
+///
+/// # Safety
+/// Implementations must uphold the cursor guarantees of [`DirectReader`].
+pub unsafe trait DirectReadHandle: MaybeSend + MaybeSync {
+    /// Size of the open value in bytes.
+    fn size(&self) -> u64;
+
+    /// Fill the cursor at the given offset. Check [`ReadIntoBuffers::is_full`] on success.
+    ///
+    /// # Errors
+    /// Returns an error on I/O failure or an invalid range.
+    fn read_into(
+        &self,
+        offset: u64,
+        output: &mut ReadIntoBuffers<'_, '_>,
+    ) -> Result<(), StorageError>;
 }
 
 /// Buffers that a store reads one byte range of a value into, in order, skipping the bytes of

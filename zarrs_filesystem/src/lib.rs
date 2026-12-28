@@ -658,24 +658,36 @@ fn read_range(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 // SAFETY: read_vectored only advances by completed reads into the original buffers.
 unsafe impl zarrs_storage::read_into::DirectReader for SyncFilesystemStore {
-    fn read_into(
+    fn open_read(
         &self,
         key: &StoreKey,
-        offset: u64,
-        output: &mut zarrs_storage::ReadIntoBuffers<'_, '_>,
-    ) -> Result<Option<u64>, StorageError> {
+    ) -> Result<Option<Arc<dyn zarrs_storage::read_into::DirectReadHandle>>, StorageError> {
         if self.as_direct_reader().is_none() {
             return Err(StorageError::Unsupported("unaligned direct I/O".into()));
         }
-        let Some(handle) = self.open_or_cached(key)? else {
-            return Ok(None);
-        };
+        Ok(self
+            .open_or_cached(key)?
+            .map(|handle| handle as Arc<dyn zarrs_storage::read_into::DirectReadHandle>))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+// SAFETY: the file outlives its descriptor and only completed reads advance the cursor.
+unsafe impl zarrs_storage::read_into::DirectReadHandle for CachedFile {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn read_into(
+        &self,
+        offset: u64,
+        output: &mut zarrs_storage::ReadIntoBuffers<'_, '_>,
+    ) -> Result<(), StorageError> {
         let range = ByteRange::FromStart(offset, Some(output.remaining() as u64));
-        if range.checked_range(handle.size).is_none() {
-            return Err(InvalidByteRangeError::new(range, handle.size).into());
+        if range.checked_range(self.size).is_none() {
+            return Err(InvalidByteRangeError::new(range, self.size).into());
         }
-        read_into::read_vectored(handle.fd, output, offset)?;
-        Ok(Some(handle.size))
+        read_into::read_vectored(self.fd, output, offset)?;
+        Ok(())
     }
 }
 
