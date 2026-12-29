@@ -20,7 +20,9 @@ mod flush;
 mod staging;
 use flush::FlushState;
 use lru::LruCache;
-use positioned_io::{RandomAccessFile, ReadAt, WriteAt};
+#[cfg(not(target_os = "linux"))]
+use positioned_io::RandomAccessFile;
+use positioned_io::{ReadAt, WriteAt};
 use staging::StagingFile;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -218,8 +220,38 @@ impl FilesystemStoreOptions {
 /// A cached open file handle and its size at open time.
 #[derive(Debug)]
 struct CachedFile {
-    file: RandomAccessFile,
+    file: OpenFile,
     size: u64,
+    #[cfg(target_os = "linux")]
+    random_access: std::sync::Once,
+}
+
+#[cfg(target_os = "linux")]
+type OpenFile = std::fs::File;
+#[cfg(not(target_os = "linux"))]
+type OpenFile = RandomAccessFile;
+
+impl CachedFile {
+    /// The file to read `range` from.
+    ///
+    /// Readahead speeds up large reads, but can also fetch data past the end of `range`.
+    /// On Linux, random access is advised (disabling readahead) from the first read that is
+    /// smaller than the rest of the file after it, so readahead never wastes more than it reads.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn file_for(&self, range: &std::ops::Range<u64>) -> &OpenFile {
+        #[cfg(target_os = "linux")]
+        if range.end - range.start < self.size - range.end {
+            self.random_access.call_once(|| {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the descriptor is open for the lifetime of `self.file`. The advice is
+                // only a hint, so a failure is ignored.
+                unsafe {
+                    libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+                }
+            });
+        }
+        &self.file
+    }
 }
 
 /// A least-recently-used cache of open file handles.
@@ -385,7 +417,7 @@ impl SyncFilesystemStore {
             }
         }
 
-        let file = match RandomAccessFile::open(self.key_to_fspath(key)) {
+        let file = match OpenFile::open(self.key_to_fspath(key)) {
             Ok(file) => file,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::NotFound {
@@ -396,7 +428,12 @@ impl SyncFilesystemStore {
         };
         let size = positioned_io::Size::size(&file)?
             .ok_or_else(|| StorageError::Other("Could not determine file size".to_string()))?;
-        let handle = Arc::new(CachedFile { file, size });
+        let handle = Arc::new(CachedFile {
+            file,
+            size,
+            #[cfg(target_os = "linux")]
+            random_access: std::sync::Once::new(),
+        });
 
         if let Some(cache) = &self.inner.handle_cache {
             lock(cache).put(key.clone(), handle.clone());
@@ -616,15 +653,12 @@ impl SyncFilesystemStore {
     }
 }
 
-/// Read `byte_range` of `file` of `file_size` bytes.
-fn read_range(
-    file: &RandomAccessFile,
-    file_size: u64,
-    byte_range: ByteRange,
-) -> Result<Bytes, StorageError> {
+/// Read `byte_range` of the open `file`.
+fn read_range(file: &CachedFile, byte_range: ByteRange) -> Result<Bytes, StorageError> {
     let range = byte_range
-        .checked_range(file_size)
-        .ok_or_else(|| StorageError::from(InvalidByteRangeError::new(byte_range, file_size)))?;
+        .checked_range(file.size)
+        .ok_or_else(|| StorageError::from(InvalidByteRangeError::new(byte_range, file.size)))?;
+    let file = file.file_for(&range);
     let offset = range.start;
     let length = usize::try_from(range.end - range.start).unwrap();
 
@@ -658,7 +692,7 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         let Some(handle) = self.open_or_cached(key)? else {
             return Ok(None);
         };
-        read_range(&handle.file, handle.size, byte_range).map(Some)
+        read_range(&handle, byte_range).map(Some)
     }
 
     fn get_partial_many<'a>(
@@ -675,14 +709,13 @@ impl SyncReadableStorageTraits for SyncFilesystemStore {
         let Some(handle) = self.open_or_cached(key)? else {
             return Ok(None);
         };
-        let file = &handle.file;
-        let file_size = handle.size;
-
         let out = byte_ranges
-            .map(|byte_range| read_range(file, file_size, byte_range))
+            .map(|byte_range| read_range(&handle, byte_range))
             .collect::<Vec<_>>();
         let values: SyncBytesIterator<'a> = Box::new(out.into_iter());
-        Ok(Some(PartialValues::new(values).with_size(Some(file_size))))
+        Ok(Some(
+            PartialValues::new(values).with_size(Some(handle.size)),
+        ))
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
