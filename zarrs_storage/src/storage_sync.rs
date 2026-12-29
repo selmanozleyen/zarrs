@@ -44,7 +44,7 @@ pub trait SyncReadableStorageTraits: MaybeSend + MaybeSync {
     }
 
     /// Optional positioned reads directly into caller-owned storage.
-    fn as_direct_reader(&self) -> Option<&dyn crate::read_into::DirectReader> {
+    fn as_read_into_storage(&self) -> Option<&dyn crate::read_into::ReadIntoStorage> {
         None
     }
 

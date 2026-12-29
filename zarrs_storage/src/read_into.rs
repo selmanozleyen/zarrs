@@ -8,7 +8,7 @@ use std::mem::MaybeUninit;
 /// # Safety
 /// Implementors must never replace the cursor, deinitialise any bytes or retain
 /// pointers after returning, even on failure. Only advance past initialised bytes.
-pub unsafe trait DirectReader: MaybeSend + MaybeSync {
+pub unsafe trait ReadIntoStorage: MaybeSend + MaybeSync {
     /// Open one value for concurrent positioned reads, or return `None` if missing.
     ///
     /// # Errors
@@ -16,7 +16,7 @@ pub unsafe trait DirectReader: MaybeSend + MaybeSync {
     fn open_read(
         &self,
         key: &StoreKey,
-    ) -> Result<Option<std::sync::Arc<dyn DirectReadHandle>>, StorageError>;
+    ) -> Result<Option<std::sync::Arc<dyn ReadIntoHandle>>, StorageError>;
 
     /// Read once, returning the value size or `None` for a missing key.
     ///
@@ -39,8 +39,8 @@ pub unsafe trait DirectReader: MaybeSend + MaybeSync {
 /// Positioned reads from one open value. The caller must not race a write to this key.
 ///
 /// # Safety
-/// Implementations must uphold the cursor guarantees of [`DirectReader`].
-pub unsafe trait DirectReadHandle: MaybeSend + MaybeSync {
+/// Implementations must uphold the cursor guarantees of [`ReadIntoStorage`].
+pub unsafe trait ReadIntoHandle: MaybeSend + MaybeSync {
     /// Size of the open value in bytes.
     fn size(&self) -> u64;
 

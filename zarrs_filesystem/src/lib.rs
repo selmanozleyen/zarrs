@@ -657,23 +657,23 @@ fn read_range(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 // SAFETY: read_vectored only advances by completed reads into the original buffers.
-unsafe impl zarrs_storage::read_into::DirectReader for SyncFilesystemStore {
+unsafe impl zarrs_storage::read_into::ReadIntoStorage for SyncFilesystemStore {
     fn open_read(
         &self,
         key: &StoreKey,
-    ) -> Result<Option<Arc<dyn zarrs_storage::read_into::DirectReadHandle>>, StorageError> {
-        if self.as_direct_reader().is_none() {
+    ) -> Result<Option<Arc<dyn zarrs_storage::read_into::ReadIntoHandle>>, StorageError> {
+        if self.as_read_into_storage().is_none() {
             return Err(StorageError::Unsupported("unaligned direct I/O".into()));
         }
         Ok(self
             .open_or_cached(key)?
-            .map(|handle| handle as Arc<dyn zarrs_storage::read_into::DirectReadHandle>))
+            .map(|handle| handle as Arc<dyn zarrs_storage::read_into::ReadIntoHandle>))
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 // SAFETY: the file outlives its descriptor and only completed reads advance the cursor.
-unsafe impl zarrs_storage::read_into::DirectReadHandle for CachedFile {
+unsafe impl zarrs_storage::read_into::ReadIntoHandle for CachedFile {
     fn size(&self) -> u64 {
         self.size
     }
@@ -693,7 +693,7 @@ unsafe impl zarrs_storage::read_into::DirectReadHandle for CachedFile {
 
 impl SyncReadableStorageTraits for SyncFilesystemStore {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn as_direct_reader(&self) -> Option<&dyn zarrs_storage::read_into::DirectReader> {
+    fn as_read_into_storage(&self) -> Option<&dyn zarrs_storage::read_into::ReadIntoStorage> {
         if cfg!(target_os = "linux") && self.inner.options.direct_io {
             None
         } else {
@@ -901,7 +901,7 @@ mod tests {
         let path = tempfile::TempDir::new().unwrap();
         let store = SyncFilesystemStore::new(path.path()).unwrap();
         let key = StoreKey::new("x").unwrap();
-        let reader = store.as_direct_reader().unwrap();
+        let reader = store.as_read_into_storage().unwrap();
         let mut a = [MaybeUninit::uninit(); 2];
         let mut b = [MaybeUninit::uninit(); 2];
         let mut dst = [&mut a[..], &mut b[..]];
