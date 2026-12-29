@@ -11,21 +11,15 @@ use crate::{
     ravel_indices,
 };
 
-/// A shared vector of axis indices, optionally restricted to one chunk.
+/// A shared vector of axis indices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrthogonalIndices {
     values: Arc<Vec<u64>>,
-    positions: Range<usize>,
-    origin: u64,
 }
 
 impl From<Arc<Vec<u64>>> for OrthogonalIndices {
     fn from(values: Arc<Vec<u64>>) -> Self {
-        Self {
-            positions: 0..values.len(),
-            values,
-            origin: 0,
-        }
+        Self { values }
     }
 }
 
@@ -48,15 +42,13 @@ impl FromIterator<u64> for OrthogonalIndices {
 }
 
 impl OrthogonalIndices {
-    /// Iterate over the coordinates relative to the current origin.
+    /// Iterate over the coordinates in input order.
     #[must_use]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = u64> + Clone + '_ {
-        self.values[self.positions.clone()]
-            .iter()
-            .map(|&i| i - self.origin)
+        self.values.iter().copied()
     }
 
-    /// Group positions in this view by ascending chunk number.
+    /// Group positions along this axis by ascending chunk number.
     ///
     /// The scan is eager. Each group is materialised on demand, in input order,
     /// including repeated coordinates. An uninterrupted visit yields a range.
@@ -68,12 +60,12 @@ impl OrthogonalIndices {
         use OrthogonalIndex::{Indices, Range};
         use std::collections::BTreeMap;
         let extent = extent.get();
-        let values = &self.values[self.positions.clone()];
+        let values = &self.values;
         let mut groups = BTreeMap::<u64, Vec<std::ops::Range<usize>>>::new();
         let mut start = 0;
         while start < values.len() {
-            let chunk = (values[start] - self.origin) / extent;
-            let origin = self.origin + chunk * extent;
+            let chunk = values[start] / extent;
+            let origin = chunk * extent;
             let bounds = origin..=origin.saturating_add(extent - 1);
             let len = values[start..]
                 .iter()
@@ -95,36 +87,6 @@ impl OrthogonalIndices {
             (chunk, positions)
         })
     }
-
-    /// Group by chunk, retaining a shared window for each uninterrupted visit.
-    /// Each tuple holds the chunk number, local indices and positions in this axis.
-    #[must_use]
-    pub fn split_by_chunk(
-        &self,
-        extent: std::num::NonZeroU64,
-    ) -> Vec<(u64, OrthogonalIndex, OrthogonalIndex)> {
-        use OrthogonalIndex::{Indices, Range};
-        let base = self.positions.start;
-        self.group_positions_by_chunk(extent)
-            .map(|(chunk, positions)| {
-                let origin = self.origin + chunk * extent.get();
-                // Positions come from usize offsets in this view.
-                let local = match &positions {
-                    Range(run) => Self {
-                        values: Arc::clone(&self.values),
-                        positions: base + usize::try_from(run.start).unwrap()
-                            ..base + usize::try_from(run.end).unwrap(),
-                        origin,
-                    },
-                    Indices(rows) => rows
-                        .iter()
-                        .map(|p| self.values[base + usize::try_from(p).unwrap()] - origin)
-                        .collect(),
-                };
-                (chunk, Indices(local), positions)
-            })
-            .collect()
-    }
 }
 
 /// The selection along one dimension of an [`OrthogonalIndexer`].
@@ -140,7 +102,7 @@ impl OrthogonalIndex {
     fn selection_len(&self) -> u64 {
         match self {
             Self::Range(range) => range.end.saturating_sub(range.start),
-            Self::Indices(indices) => indices.positions.len() as u64,
+            Self::Indices(indices) => indices.values.len() as u64,
         }
     }
 
@@ -159,10 +121,7 @@ impl OrthogonalIndex {
     fn index_at(&self, position: u64) -> u64 {
         match self {
             Self::Range(range) => range.start + position,
-            Self::Indices(indices) => {
-                indices.values[indices.positions.start + usize::try_from(position).unwrap()]
-                    - indices.origin
-            }
+            Self::Indices(indices) => indices.values[usize::try_from(position).unwrap()],
         }
     }
 }
@@ -349,52 +308,32 @@ mod tests {
     fn check_positions(input: &OrthogonalIndices, extent: u64) {
         let n = std::num::NonZeroU64::new(extent).unwrap();
         let groups = input.group_positions_by_chunk(n);
-        let parts = input.split_by_chunk(n);
-        assert_eq!(groups.len(), parts.len());
-        let values = input.iter().collect::<Vec<_>>();
-        let mut seen = vec![false; values.len()];
-        let mut previous = None;
-        for ((chunk, positions), (key, local, rows)) in groups.zip(parts) {
-            assert!(previous.is_none_or(|p| p < chunk));
-            previous = Some(chunk);
-            assert_eq!(key, chunk);
-            assert_eq!(positions, rows);
-            let Indices(view) = local else { panic!() };
-            assert_eq!(view.iter().len() as u64, rows.selection_len());
-            let mut last = None;
-            for (i, value) in view.iter().enumerate() {
-                let p = usize::try_from(rows.index_at(i as u64)).unwrap();
-                assert!(last.is_none_or(|l| l < p));
-                last = Some(p);
-                assert!(!std::mem::replace(&mut seen[p], true));
-                assert_eq!((chunk, value), (values[p] / extent, values[p] % extent));
+        let mut expected = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for (position, value) in input.iter().enumerate() {
+            expected
+                .entry(value / extent)
+                .or_default()
+                .push(position as u64);
+        }
+        assert_eq!(groups.len(), expected.len());
+        for ((chunk, positions), (key, rows)) in groups.zip(expected) {
+            assert_eq!(chunk, key);
+            assert_eq!(positions.selection_len(), rows.len() as u64);
+            for (i, row) in rows.into_iter().enumerate() {
+                assert_eq!(positions.index_at(i as u64), row);
             }
         }
-        assert!(seen.into_iter().all(|v| v));
     }
 
     #[test]
-    fn positions_are_relative_to_the_current_view() {
+    fn revisited_chunks_preserve_input_positions() {
         let input = OrthogonalIndices::from([5, 1002, 8, 1005]);
-        check_positions(&input, 1000);
-        let outer = OrthogonalIndices::from([2, 4005, 5002, 4008, 5005]);
-        let parts = outer.split_by_chunk(4000.try_into().unwrap());
-        let Indices(nested) = &parts[1].1 else {
-            panic!()
-        };
-        assert_eq!(nested.positions.start, 1);
-        assert_eq!(nested.origin, 4000);
-        check_positions(nested, 1000);
-        for axis in [&input, nested] {
-            let parts = axis.split_by_chunk(1000.try_into().unwrap());
-            assert_eq!(
-                parts,
-                vec![
-                    (0, Indices([5, 8].into()), Indices([0, 2].into())),
-                    (1, Indices([2, 5].into()), Indices([1, 3].into())),
-                ]
-            );
-        }
+        assert_eq!(
+            input
+                .group_positions_by_chunk(1000.try_into().unwrap())
+                .collect::<Vec<_>>(),
+            [(0, Indices([0, 2].into())), (1, Indices([1, 3].into()))]
+        );
     }
 
     #[test]
@@ -408,45 +347,14 @@ mod tests {
     }
 
     #[test]
-    fn uninterrupted_visits_share_the_source_even_when_unsorted() {
-        let values = Arc::new(vec![5, 1, 3, 1028, 1026, 1026]);
-        let input = OrthogonalIndices::from(Arc::clone(&values));
-        let parts = input.split_by_chunk(1024.try_into().unwrap());
-        assert_eq!(parts.len(), 2);
-        for (i, (_, local, output)) in parts.iter().enumerate() {
-            let Indices(view) = local else { panic!() };
-            assert!(Arc::ptr_eq(&values, &view.values));
-            assert_eq!(output, &Range(3 * i as u64..3 * i as u64 + 3));
-            assert!(view.iter().eq([[5, 1, 3], [4, 2, 2]][i]));
-        }
-        let Indices(second) = &parts[1].1 else {
-            panic!()
-        };
-        let nested = second.split_by_chunk(3.try_into().unwrap());
-        let Indices(view) = &nested[0].1 else {
-            panic!()
-        };
-        assert!(Arc::ptr_eq(&values, &view.values));
-        assert!(view.iter().eq([2, 2]));
-        assert_eq!(nested[0].2, Range(1..3));
-        assert_eq!(nested[1].1.index_at(0), 1);
-    }
-
-    #[test]
     fn only_revisited_chunks_need_explicit_output_positions() {
-        let values = Arc::new(vec![5, 1, 1028, 1026, 3]);
-        let parts =
-            OrthogonalIndices::from(Arc::clone(&values)).split_by_chunk(1024.try_into().unwrap());
-        let (0, Indices(local), Indices(output)) = &parts[0] else {
-            panic!()
-        };
-        assert!(local.iter().eq([5, 1, 3]));
-        assert!(output.iter().eq([0, 1, 4]));
-        let (1, Indices(view), output) = &parts[1] else {
-            panic!()
-        };
-        assert!(Arc::ptr_eq(&values, &view.values));
-        assert_eq!(output, &Range(2..4));
+        let input = OrthogonalIndices::from([5, 1, 1028, 1026, 1026, 3]);
+        assert_eq!(
+            input
+                .group_positions_by_chunk(1024.try_into().unwrap())
+                .collect::<Vec<_>>(),
+            [(0, Indices([0, 1, 5].into())), (1, Range(2..5))]
+        );
     }
 
     #[test]
