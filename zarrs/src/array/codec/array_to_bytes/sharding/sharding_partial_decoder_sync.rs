@@ -26,7 +26,7 @@ use zarrs_storage::StorageError;
 use zarrs_storage::byte_range::{ByteLength, ByteOffset, ByteRange};
 
 /// Partial decoder for the sharding codec.
-pub(crate) struct ShardingPartialDecoder {
+pub struct ShardingPartialDecoder {
     input_handle: Arc<dyn BytesPartialDecoderTraits>,
     data_type: DataType,
     fill_value: FillValue,
@@ -74,10 +74,23 @@ impl ShardingPartialDecoder {
         })
     }
 
+    /// Return the inner shape when raw subchunk bytes are already in memory order.
+    pub fn raw_subchunk_shape(&self) -> Result<Option<&ChunkShape>, CodecError> {
+        let c = &self.inner_codecs;
+        Ok((c.array_to_array_codecs().is_empty()
+            && c.bytes_to_bytes_codecs().is_empty()
+            && c.array_to_bytes_codec().is_decode_passthrough(
+                &self.subchunk_shape,
+                &self.data_type,
+                &self.fill_value,
+            )?)
+        .then_some(&self.subchunk_shape))
+    }
+
     /// Retrieve the byte range of an encoded subchunk.
     ///
     /// The `chunk_indices` are relative to the start of the shard.
-    pub(crate) fn subchunk_byte_range(
+    pub fn subchunk_byte_range(
         &self,
         chunk_indices: &[u64],
     ) -> Result<Option<ByteRange>, CodecError> {
