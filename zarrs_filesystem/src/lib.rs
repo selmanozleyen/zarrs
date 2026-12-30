@@ -20,6 +20,8 @@ use zarrs_storage::{
 
 #[cfg(target_os = "linux")]
 mod direct_io;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod read_into;
 use lru::LruCache;
 use positioned_io::{RandomAccessFile, ReadAt, WriteAt};
 use std::collections::HashMap;
@@ -100,11 +102,57 @@ impl FilesystemStoreOptions {
     }
 }
 
-/// A cached open file handle and its size at open time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type OpenFile = std::fs::File;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+type OpenFile = RandomAccessFile;
+
+/// A shared, read-only handle for positioned reads into disjoint destinations.
+/// As with other store reads, do not overlap reads with writes to the key.
 #[derive(Debug)]
-struct CachedFile {
-    file: RandomAccessFile,
+pub struct FilesystemReadHandle {
+    file: OpenFile,
     size: u64,
+}
+
+impl FilesystemReadHandle {
+    /// Size in bytes at open time.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Fill disjoint destinations from one file range starting at `offset`.
+    /// `gaps` is empty or gives the bytes to skip before each destination.
+    /// On success every destination is fully initialised, including after short reads.
+    /// On error the caller must treat the destinations as potentially uninitialised.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid range, a mismatched gap count, or an I/O failure.
+    pub fn read_exact_vectored_at(
+        &self,
+        offset: u64,
+        buffers: &mut [&mut [std::mem::MaybeUninit<u8>]],
+        gaps: &[usize],
+    ) -> Result<(), StorageError> {
+        if !gaps.is_empty() && gaps.len() != buffers.len() {
+            return Err(StorageError::Other("expected one gap per buffer".into()));
+        }
+        let length = buffers
+            .iter()
+            .map(|b| b.len() as u64)
+            .chain(gaps.iter().map(|&g| g as u64))
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| StorageError::Other("file range too large".into()))?;
+        let range = ByteRange::FromStart(offset, Some(length));
+        if offset.checked_add(length).is_none_or(|end| end > self.size) {
+            return Err(InvalidByteRangeError::new(range, self.size).into());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return Ok(read_into::read_vectored(&self.file, offset, buffers, gaps)?);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Err(StorageError::Unsupported("positioned reads".into()))
+    }
 }
 
 /// A synchronous file system store.
@@ -118,7 +166,7 @@ pub struct FilesystemStore {
     sort: bool,
     options: FilesystemStoreOptions,
     files: Mutex<HashMap<StoreKey, Arc<RwLock<()>>>>,
-    handle_cache: Option<Mutex<LruCache<StoreKey, Arc<CachedFile>>>>,
+    handle_cache: Option<Mutex<LruCache<StoreKey, Arc<FilesystemReadHandle>>>>,
 }
 
 impl FilesystemStore {
@@ -195,12 +243,28 @@ impl FilesystemStore {
         path
     }
 
+    /// Open a positioned reader, sharing the store's configured handle cache.
+    /// Do not overlap reads with writes to the same key.
+    pub fn open_read(
+        &self,
+        key: &StoreKey,
+    ) -> Result<Option<Arc<FilesystemReadHandle>>, StorageError> {
+        let mutex = self.get_file_mutex(key);
+        let _guard = mutex
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.open_or_cached(key)
+    }
+
     /// Open the file for `key`, or retrieve/populate the cached handle if the file handle cache is
     /// enabled.
     ///
     /// Returns [`None`] if the file does not exist.
     /// Must be called with the file mutex of `key` held (read or write).
-    fn open_or_cached(&self, key: &StoreKey) -> Result<Option<Arc<CachedFile>>, StorageError> {
+    fn open_or_cached(
+        &self,
+        key: &StoreKey,
+    ) -> Result<Option<Arc<FilesystemReadHandle>>, StorageError> {
         if let Some(cache) = &self.handle_cache {
             if let Some(handle) = cache.lock().unwrap().get(key) {
                 return Ok(Some(handle.clone()));
@@ -218,7 +282,9 @@ impl FilesystemStore {
         };
         let size = positioned_io::Size::size(&file)?
             .ok_or_else(|| StorageError::Other("Could not determine file size".to_string()))?;
-        let handle = Arc::new(CachedFile { file, size });
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let file = file.try_into_inner().map_err(|(_, err)| err)?;
+        let handle = Arc::new(FilesystemReadHandle { file, size });
 
         if let Some(cache) = &self.handle_cache {
             cache.lock().unwrap().put(key.clone(), handle.clone());
