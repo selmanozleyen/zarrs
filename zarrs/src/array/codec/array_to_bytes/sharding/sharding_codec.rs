@@ -264,6 +264,7 @@ impl ArrayToBytesCodecTraits for ShardingCodec {
         if data_type.is_optional() {
             let input: Arc<dyn BytesPartialDecoderTraits> = Arc::new(encoded_shard.into_owned());
             return super::sharding_partial_decoder_sync::partial_decode(
+                None,
                 &input,
                 data_type,
                 fill_value,

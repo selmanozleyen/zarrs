@@ -62,6 +62,7 @@ half.workspace = true
 inventory.workspace = true
 itertools = "0.14.0"
 lru = "0.16.0"
+quick_cache = { version = "0.6.16" }
 moka = { version = "0.12.8", features = ["sync"] }
 ndarray = { version = "0.17.1", optional = true }
 num.workspace = true
@@ -101,7 +102,6 @@ zstd = { version = "0.13.3", features = ["zstdmt", "experimental"], optional = t
 blosc-src = { version = "0.3.6", features = ["snappy", "lz4", "zlib", "zstd"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-quick_cache = { version = "0.6.16" }
 uuid = { version = "^1.1.0", features = ["v4", "js"] }
 zstd = { version = "0.13.3", optional = true }
 blusc = { version = "0.0.8", optional = true }

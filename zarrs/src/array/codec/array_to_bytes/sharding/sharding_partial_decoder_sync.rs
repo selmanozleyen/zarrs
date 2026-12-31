@@ -27,6 +27,7 @@ use zarrs_storage::byte_range::{ByteLength, ByteOffset, ByteRange};
 
 /// Partial decoder for the sharding codec.
 pub(crate) struct ShardingPartialDecoder {
+    decoders: super::inner_decoder_cache::InnerDecoderCache<Arc<dyn ArrayPartialDecoderTraits>>,
     input_handle: Arc<dyn BytesPartialDecoderTraits>,
     data_type: DataType,
     fill_value: FillValue,
@@ -63,6 +64,7 @@ impl ShardingPartialDecoder {
         )?;
 
         Ok(Self {
+            decoders: super::inner_decoder_cache::InnerDecoderCache::new(),
             input_handle,
             data_type,
             fill_value,
@@ -108,6 +110,9 @@ impl ShardingPartialDecoder {
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn partial_decode(
+    cache: Option<
+        &super::inner_decoder_cache::InnerDecoderCache<Arc<dyn ArrayPartialDecoderTraits>>,
+    >,
     input_handle: &Arc<dyn BytesPartialDecoderTraits>,
     data_type: &DataType,
     fill_value: &FillValue,
@@ -125,6 +130,7 @@ pub(crate) fn partial_decode(
         {
             let (mut data, mut masks) = buffers.views()?;
             partial_decode_fixed_array_subset_into(
+                cache,
                 input_handle,
                 data_type,
                 fill_value,
@@ -179,6 +185,7 @@ impl ArrayPartialDecoderTraits for ShardingPartialDecoder {
 
     fn size_held(&self) -> usize {
         self.input_handle.size_held()
+            + self.decoders.size_held()
             + self.shard_index.as_ref().map_or(0, Vec::len) * size_of::<u64>()
     }
 
@@ -188,6 +195,7 @@ impl ArrayPartialDecoderTraits for ShardingPartialDecoder {
         options: &CodecOptions,
     ) -> Result<ArrayBytes<'_>, CodecError> {
         partial_decode(
+            Some(&self.decoders),
             &self.input_handle,
             &self.data_type,
             &self.fill_value,
@@ -218,6 +226,7 @@ impl ArrayPartialDecoderTraits for ShardingPartialDecoder {
             && let Some(subset) = indexer.as_array_subset()
         {
             partial_decode_fixed_array_subset_into(
+                Some(&self.decoders),
                 &self.input_handle,
                 &self.data_type,
                 &self.fill_value,
@@ -278,6 +287,9 @@ fn get_subchunk_partial_decoder(
 
 #[expect(clippy::too_many_arguments)]
 fn partial_decode_fixed_array_subset_into(
+    cache: Option<
+        &super::inner_decoder_cache::InnerDecoderCache<Arc<dyn ArrayPartialDecoderTraits>>,
+    >,
     input_handle: &Arc<dyn BytesPartialDecoderTraits>,
     data_type: &DataType,
     fill_value: &FillValue,
@@ -346,16 +358,25 @@ fn partial_decode_fixed_array_subset_into(
             fill_target(target, data_type, fill_value)
         } else {
             // Partially decode the subchunk
-            let inner_partial_decoder = get_subchunk_partial_decoder(
-                input_handle,
-                data_type,
-                fill_value,
-                subchunk_shape,
-                inner_codecs,
-                &options,
-                offset,
-                size,
-            )?;
+            let create = || {
+                get_subchunk_partial_decoder(
+                    input_handle,
+                    data_type,
+                    fill_value,
+                    subchunk_shape,
+                    inner_codecs,
+                    &options,
+                    offset,
+                    size,
+                )
+            };
+            let inner_partial_decoder =
+                if let Some(cache) = cache.and_then(|c| c.for_read(inner_codecs)) {
+                    let key = (shard_index_idx, options.validate_checksums());
+                    super::inner_decoder_cache::get_or_decode(cache, key, create)?
+                } else {
+                    create()?
+                };
             inner_partial_decoder.partial_decode_into(
                 &chunk_subset_overlap
                     .relative_to(chunk_subset.start())

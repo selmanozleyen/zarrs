@@ -25,6 +25,8 @@ use zarrs_storage::byte_range::{ByteLength, ByteOffset, ByteRange};
 
 /// Asynchronous partial decoder for the sharding codec.
 pub(crate) struct AsyncShardingPartialDecoder {
+    decoders:
+        super::inner_decoder_cache::InnerDecoderCache<Arc<dyn AsyncArrayPartialDecoderTraits>>,
     input_handle: Arc<dyn AsyncBytesPartialDecoderTraits>,
     data_type: DataType,
     fill_value: FillValue,
@@ -62,6 +64,7 @@ impl AsyncShardingPartialDecoder {
         .await?;
 
         Ok(Self {
+            decoders: super::inner_decoder_cache::InnerDecoderCache::new(),
             input_handle,
             data_type,
             fill_value,
@@ -108,6 +111,9 @@ impl AsyncShardingPartialDecoder {
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn partial_decode(
+    cache: Option<
+        &super::inner_decoder_cache::InnerDecoderCache<Arc<dyn AsyncArrayPartialDecoderTraits>>,
+    >,
     input_handle: &Arc<dyn AsyncBytesPartialDecoderTraits>,
     data_type: &DataType,
     fill_value: &FillValue,
@@ -125,6 +131,7 @@ pub(crate) async fn partial_decode(
         {
             let (mut data, mut masks) = buffers.views()?;
             partial_decode_fixed_array_subset_into(
+                cache,
                 input_handle,
                 data_type,
                 fill_value,
@@ -184,6 +191,7 @@ impl AsyncArrayPartialDecoderTraits for AsyncShardingPartialDecoder {
 
     fn size_held(&self) -> usize {
         self.input_handle.size_held()
+            + self.decoders.size_held()
             + self.shard_index.as_ref().map_or(0, Vec::len) * size_of::<u64>()
     }
 
@@ -193,6 +201,7 @@ impl AsyncArrayPartialDecoderTraits for AsyncShardingPartialDecoder {
         options: &CodecOptions,
     ) -> Result<ArrayBytes<'_>, CodecError> {
         partial_decode(
+            Some(&self.decoders),
             &self.input_handle,
             &self.data_type,
             &self.fill_value,
@@ -224,6 +233,7 @@ impl AsyncArrayPartialDecoderTraits for AsyncShardingPartialDecoder {
             && let Some(subset) = indexer.as_array_subset()
         {
             partial_decode_fixed_array_subset_into(
+                Some(&self.decoders),
                 &self.input_handle,
                 &self.data_type,
                 &self.fill_value,
@@ -287,6 +297,9 @@ async fn get_subchunk_partial_decoder(
 #[allow(clippy::too_many_lines)]
 #[expect(clippy::too_many_arguments)]
 async fn partial_decode_fixed_array_subset_into(
+    cache: Option<
+        &super::inner_decoder_cache::InnerDecoderCache<Arc<dyn AsyncArrayPartialDecoderTraits>>,
+    >,
     input_handle: &Arc<dyn AsyncBytesPartialDecoderTraits>,
     data_type: &DataType,
     fill_value: &FillValue,
@@ -360,7 +373,7 @@ async fn partial_decode_fixed_array_subset_into(
             fill_target(target, data_type, fill_value)
         } else {
             // Partially decode the subchunk
-            let inner_partial_decoder = get_subchunk_partial_decoder(
+            let create = get_subchunk_partial_decoder(
                 input_handle,
                 data_type,
                 fill_value,
@@ -369,8 +382,14 @@ async fn partial_decode_fixed_array_subset_into(
                 options,
                 offset,
                 size,
-            )
-            .await?;
+            );
+            let inner_partial_decoder =
+                if let Some(cache) = cache.and_then(|c| c.for_read(inner_codecs)) {
+                    let key = (shard_index_idx, options.validate_checksums());
+                    cache.get_or_insert_async(&key, create).await?
+                } else {
+                    create.await?
+                };
             inner_partial_decoder
                 .partial_decode_into(
                     &chunk_subset_overlap

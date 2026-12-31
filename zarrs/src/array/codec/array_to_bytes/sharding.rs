@@ -52,6 +52,7 @@
 //! # serde_json::from_str::<ShardingCodecConfigurationV1>(JSON).unwrap();
 //!
 
+mod inner_decoder_cache;
 mod sharding_codec;
 mod sharding_codec_builder;
 mod sharding_options;
@@ -974,6 +975,57 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(all(feature = "async", feature = "zstd"))]
+    #[tokio::test]
+    async fn repeated_subsets_reuse_one_zstd_subchunk() {
+        let shape: ChunkShape = vec![NonZeroU64::new(4).unwrap(); 2];
+        let dtype = data_type::uint8();
+        let fill = FillValue::from(0u8);
+        let options = CodecOptions::default();
+        let codec = Arc::new(
+            ShardingCodecBuilder::new(shape.clone(), &dtype)
+                .bytes_to_bytes_codecs(vec![Arc::new(crate::array::codec::ZstdCodec::new(
+                    1, false,
+                ))])
+                .build(),
+        );
+        let bytes = ArrayBytes::from((0u8..16).collect::<Vec<_>>());
+        let encoded = Arc::new(
+            codec
+                .encode(bytes, &shape, &dtype, &fill, &options)
+                .unwrap(),
+        );
+        let sync = codec
+            .clone()
+            .partial_decoder(encoded.clone(), &shape, &dtype, &fill, &options)
+            .unwrap();
+        let asynchronous = codec
+            .async_partial_decoder(encoded, &shape, &dtype, &fill, &options)
+            .await
+            .unwrap();
+        let initial_sync = sync.size_held();
+        let initial_async = asynchronous.size_held();
+        for row in [3u8, 1, 0, 3] {
+            let start = u64::from(row);
+            let subset = ArraySubset::new_with_ranges(&[start..start + 1, 0..1]);
+            let a = sync
+                .partial_decode(&subset, &options)
+                .unwrap()
+                .into_fixed()
+                .unwrap();
+            let b = asynchronous
+                .partial_decode(&subset, &options)
+                .await
+                .unwrap()
+                .into_fixed()
+                .unwrap();
+            assert_eq!(a.as_ref(), &[row * 4]);
+            assert_eq!(b.as_ref(), &[row * 4]);
+            assert_eq!(sync.size_held(), initial_sync + 16);
+            assert_eq!(asynchronous.size_held(), initial_async + 16);
         }
     }
 

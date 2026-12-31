@@ -114,6 +114,7 @@ impl ArrayPartialDecoderTraits for ShardingPartialEncoder {
         options: &CodecOptions,
     ) -> Result<ArrayBytes<'_>, CodecError> {
         super::sharding_partial_decoder_sync::partial_decode(
+            None,
             &self.input_output_handle.clone().into_dyn_decoder(),
             &self.data_type,
             &self.fill_value,
