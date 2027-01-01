@@ -31,6 +31,8 @@ mod tensor;
 
 pub mod builder;
 pub mod chunk_cache;
+mod chunk_reads;
+pub use chunk_reads::{ChunkRead, retrieve_chunk_selections_into};
 pub mod chunk_grid;
 pub mod chunk_key_encoding;
 pub mod codec;
