@@ -1,3 +1,7 @@
+use crate::IntoConcurrentLimitIterator;
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::iter::ParallelIterator;
+
 #[cfg(feature = "async")]
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -250,43 +254,82 @@ where
 {
     let array_subset_start = array_subset.start();
 
-    let chunk_overlap = |chunk_indices: &[u64]| -> Result<_, ArrayError> {
-        let chunk_subset = array.chunk_subset(chunk_indices)?;
+    let project = |chunk_indices: ArrayIndices| -> Result<_, ArrayError> {
+        let chunk_subset = array.chunk_subset(&chunk_indices)?;
         let overlap = chunk_subset.overlap(array_subset)?;
-        let overlap_in_view = overlap.relative_to(&array_subset_start)?;
-
-        // SAFETY: chunks represent disjoint array subsets
-        let target = unsafe { output_target.subdivide(overlap_in_view) }?;
-        Ok((chunk_subset, overlap, target))
+        let destination = overlap.relative_to(&array_subset_start)?;
+        Ok(((chunk_indices, chunk_subset, overlap), destination))
     };
-    let (chunk_overlap, retrieve_chunk_overlap_into) =
-        (&chunk_overlap, &retrieve_chunk_overlap_into);
-    let retrieve_chunk = |chunk_indices: ArrayIndices| async move {
-        let (chunk_subset, overlap, target) = chunk_overlap(&chunk_indices)?;
-        retrieve_chunk_overlap_into(chunk_indices, chunk_subset, overlap, target).await
-    };
-
-    super::async_concurrent_try_for_each(chunks, chunk_concurrent_limit, retrieve_chunk).await
+    // SAFETY: intersecting the same rectangle with distinct grid cells produces disjoint targets.
+    unsafe {
+        async_retrieve_disjoint_into(
+            chunks.indices(),
+            chunk_concurrent_limit,
+            output_target,
+            project,
+            |(indices, chunk, overlap), target| {
+                retrieve_chunk_overlap_into(indices, chunk, overlap, target)
+            },
+        )
+        .await
+    }
 }
 
-impl<TStorage: ?Sized> Array<TStorage> {
-    /// Decode the encoded chunk `chunk_encoded` with `chunk_shape` into `output_target`.
-    pub(super) fn decode_chunk_into(
-        &self,
-        chunk_encoded: Bytes,
-        chunk_shape: &[NonZeroU64],
-        output_target: &mut ArrayBytesTarget<'_>,
-        options: &CodecOptions,
-        resources: &Resources,
-    ) -> Result<(), ArrayError> {
-        self.codecs_bound()
-            .decode_into(
-                CowBytes::Shared(chunk_encoded).into(),
-                chunk_shape,
-                output_target,
-                options,
-                resources.compute(),
-            )
-            .map_err(ArrayError::CodecError)
-    }
+/// Dispatch disjoint projections without collecting the regular chunk grid.
+///
+/// # Safety
+/// All destinations produced by `project` must be mutually disjoint. The caller must
+/// ensure exclusive access to those elements of `output` until the operation returns.
+#[ambisync(sync(types(Fut => Result<(), ArrayError>)))]
+pub(super) async unsafe fn async_retrieve_disjoint_into<
+    'a,
+    I,
+    T,
+    P,
+    F,
+    #[sync_bounds(IntoConcurrentLimitIterator<Item = I>)] Jobs: IntoIterator<Item = I>,
+    #[async_only] Fut,
+>(
+    jobs: Jobs,
+    limit: usize,
+    output: &ArrayBytesTarget<'a>,
+    project: P,
+    read: F,
+) -> Result<(), ArrayError>
+where
+    P: Fn(I) -> Result<(T, ArraySubset), ArrayError> + MaybeSync,
+    F: Fn(T, ArrayBytesTarget<'a>) -> Fut + MaybeSync,
+    Fut: Future<Output = Result<(), ArrayError>>,
+{
+    let (project, read) = (&project, &read);
+    let execute = |job| async move {
+        let (source, destination) = project(job)?;
+        // SAFETY: the caller guarantees disjointness. subdivide checks bounds.
+        let target = unsafe { output.subdivide(destination)? };
+        read(source, target).await
+    };
+    ambisync::alt!(
+        sync => jobs.concurrent_limit(limit).try_for_each(execute),
+        async => super::for_each_until_failure(jobs.into_iter(),limit,execute).await
+    )
+}
+
+/// Decode an already retrieved object into its output view.
+pub(super) fn decode_chunk_into(
+    codecs: &crate::array::CodecChainBound,
+    chunk_encoded: Bytes,
+    chunk_shape: &[NonZeroU64],
+    output_target: &mut ArrayBytesTarget<'_>,
+    options: CodecOptions,
+    resources: &Resources,
+) -> Result<(), ArrayError> {
+    codecs
+        .decode_into(
+            CowBytes::Shared(chunk_encoded).into(),
+            chunk_shape,
+            output_target,
+            &options,
+            resources.compute(),
+        )
+        .map_err(ArrayError::CodecError)
 }

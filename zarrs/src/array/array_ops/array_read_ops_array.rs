@@ -87,7 +87,14 @@ impl<TStorage: ?Sized + AsyncReadableStorageTraits + 'static> AsyncArrayReadOps
             self.element_order(),
             bytemuck::must_cast_slice(&chunk_shape),
             |target| {
-                self.decode_chunk_into(take_encoded(), &chunk_shape, target, options, resources)
+                super::array_read_ops_common::decode_chunk_into(
+                    &self.codecs_bound(),
+                    take_encoded(),
+                    &chunk_shape,
+                    target,
+                    *options,
+                    resources,
+                )
             },
             || super::decode_chunk(self, take_encoded(), &chunk_shape, options, resources),
         )
@@ -405,11 +412,12 @@ impl<TStorage: ?Sized + AsyncReadableStorageTraits + 'static> Array<TStorage> {
         let chunk_shape = self.chunk_shape(chunk_indices)?;
         validate_target_num_elements(output_target, chunk_shape.num_elements_u64())?;
         if let Some(chunk_encoded) = self.async_retrieve_encoded_chunk(chunk_indices).await? {
-            self.decode_chunk_into(
+            super::array_read_ops_common::decode_chunk_into(
+                &self.codecs_bound(),
                 chunk_encoded,
                 &chunk_shape,
                 output_target,
-                options,
+                *options,
                 resources,
             )
         } else {
