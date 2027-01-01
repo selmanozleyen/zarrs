@@ -584,7 +584,7 @@ fn partial_decode_indexer<T: SyncBytesPartialDecoderTraits + ?Sized + 'static>(
     let Some(shard_index) = shard_index else {
         return super::partial_decode_empty_shard(data_type, fill_value, indexer);
     };
-    let groups = super::group_indices_by_subchunk(subchunk_grid, subchunk_shape, indexer)?;
+    let groups = super::group_reads_by_subchunk(subchunk_grid, subchunk_shape, indexer)?;
     let (subchunk_concurrent_limit, resources) =
         super::get_concurrent_target_and_partial_resources(
             inner_codecs,
@@ -593,8 +593,6 @@ fn partial_decode_indexer<T: SyncBytesPartialDecoderTraits + ?Sized + 'static>(
             resources,
         )?;
     let decoded = groups
-        .into_iter()
-        .collect::<Vec<_>>()
         .concurrent_limit(subchunk_concurrent_limit)
         .map(|(subchunk_index, group)| {
             let shard_index_idx = usize::try_from(subchunk_index).unwrap();
@@ -603,7 +601,7 @@ fn partial_decode_indexer<T: SyncBytesPartialDecoderTraits + ?Sized + 'static>(
             {
                 let decoder = get_subchunk_partial_decoder(
                     input_handle,
-                    &group.subchunk_shape,
+                    group.shape(),
                     inner_codecs,
                     options,
                     &resources,
@@ -611,12 +609,12 @@ fn partial_decode_indexer<T: SyncBytesPartialDecoderTraits + ?Sized + 'static>(
                     size,
                 )?;
                 decoder
-                    .partial_decode(&group, options, &resources)?
+                    .partial_decode(group.indexer(), options, &resources)?
                     .into_owned()
             } else {
-                ArrayBytes::new_fill_value(data_type, group.len(), fill_value)?
+                ArrayBytes::new_fill_value(data_type, group.indexer().len(), fill_value)?
             };
-            Ok::<_, CodecError>((bytes, group.positions))
+            Ok::<_, CodecError>((bytes, group.into_positions()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     super::merge_indexer_subchunks(decoded, usize::try_from(indexer.len()).unwrap(), data_type)
@@ -646,7 +644,7 @@ fn partial_decode_fixed_indexer_into<T: SyncBytesPartialDecoderTraits + ?Sized +
     let Some(shard_index) = shard_index else {
         return copy_fill_value_into(data_type, fill_value, output_target);
     };
-    let groups = super::group_indices_by_subchunk(subchunk_grid, subchunk_shape, indexer)?;
+    let groups = super::group_reads_by_subchunk(subchunk_grid, subchunk_shape, indexer)?;
     let (subchunk_concurrent_limit, resources) =
         super::get_concurrent_target_and_partial_resources(
             inner_codecs,
@@ -674,28 +672,26 @@ fn partial_decode_fixed_indexer_into<T: SyncBytesPartialDecoderTraits + ?Sized +
     if groups.len() == 1 {
         // Positions within a group are ascending and cover every element, so decode in place
         let (subchunk_index, group) = groups.into_iter().next().expect("one group");
-        return if let Some(decoder) = subchunk_decoder(subchunk_index, &group.subchunk_shape)? {
-            decoder.partial_decode_into(&group, output_target, options, &resources)
+        return if let Some(decoder) = subchunk_decoder(subchunk_index, group.shape())? {
+            decoder.partial_decode_into(group.indexer(), output_target, options, &resources)
         } else {
             copy_fill_value_into(data_type, fill_value, output_target)
         };
     }
 
     let decoded = groups
-        .into_iter()
-        .collect::<Vec<_>>()
         .concurrent_limit(subchunk_concurrent_limit)
         .map(|(subchunk_index, group)| {
-            let bytes = subchunk_decoder(subchunk_index, &group.subchunk_shape)?
+            let bytes = subchunk_decoder(subchunk_index, group.shape())?
                 .map(|decoder| {
                     Ok::<_, CodecError>(
                         decoder
-                            .partial_decode(&group, options, &resources)?
+                            .partial_decode(group.indexer(), options, &resources)?
                             .into_owned(),
                     )
                 })
                 .transpose()?;
-            Ok::<_, CodecError>((group.positions, bytes))
+            Ok::<_, CodecError>((group.into_positions(), bytes))
         })
         .collect::<Result<Vec<_>, _>>()?;
     for (positions, bytes) in decoded {

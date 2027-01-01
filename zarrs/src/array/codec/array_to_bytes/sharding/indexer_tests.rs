@@ -297,10 +297,40 @@ fn fixture(variable: bool, nested: bool, index_location: ShardingIndexLocation) 
     }
 }
 
-fn selections(nested: bool) -> Vec<(Vec<Vec<u64>>, Vec<u64>)> {
+#[test]
+fn overlapping_subsets_keep_local_rectangles_and_output_order() {
+    let shape = [NonZeroU64::new(3).unwrap(); 2];
+    let inner = [NonZeroU64::new(2).unwrap(); 2];
+    let grid = subchunk_grid(&shape, &inner).unwrap();
+    let subsets = vec![
+        ArraySubset::new_with_ranges(&[1..3, 1..3]),
+        ArraySubset::new_with_ranges(&[0..3, 2..3]),
+    ];
+    let groups = group_reads_by_subchunk(&grid, &inner, &subsets).unwrap();
+    // The top-right chunk is clipped to one column. Both intersections must
+    // reach its decoder as rectangles, including the repeated element.
+    let (_, group) = groups.into_iter().find(|(key, _)| *key == 1).unwrap();
+    let local = group.indexer().as_array_subsets().unwrap();
+    assert_eq!(local.len(), 2);
+    assert_eq!(local[0].start().as_ref(), &[1, 0]);
+    assert_eq!(local[0].shape().as_ref(), &[1, 1]);
+    assert_eq!(local[1].start().as_ref(), &[0, 0]);
+    assert_eq!(local[1].shape().as_ref(), &[2, 1]);
+    assert_eq!(group.into_positions(), [1, 4, 5]);
+}
+
+fn selections(nested: bool) -> Vec<(Box<dyn Indexer>, Vec<u64>)> {
+    // Two overlapping boxes, an empty box and a repeat across inner chunk boundaries.
+    let boxes = vec![
+        ArraySubset::new_with_ranges(&[1..3, 1..4]),
+        ArraySubset::new_with_ranges(&[3..4, 0..4]),
+        ArraySubset::new_with_ranges(&[2..4, 2..4]),
+        ArraySubset::new_empty(2),
+        ArraySubset::new_with_ranges(&[1..3, 1..4]),
+    ];
     vec![
         (
-            vec![
+            Box::new(vec![
                 vec![3, 3],
                 vec![0, 1],
                 vec![2, 2],
@@ -310,7 +340,7 @@ fn selections(nested: bool) -> Vec<(Vec<Vec<u64>>, Vec<u64>)> {
                 vec![1, 3],
                 vec![0, 0],
                 vec![2, 0],
-            ],
+            ]),
             if nested {
                 vec![1, 1, 1, 1, 1, 2]
             } else {
@@ -318,11 +348,24 @@ fn selections(nested: bool) -> Vec<(Vec<Vec<u64>>, Vec<u64>)> {
             },
         ),
         (
-            vec![vec![0, 2], vec![1, 3], vec![0, 2]],
+            Box::new(vec![vec![0, 2], vec![1, 3], vec![0, 2]]),
             if nested { vec![1, 2] } else { vec![3] },
         ),
-        (vec![vec![0, 0], vec![1, 1], vec![0, 0]], vec![]),
-        (vec![], vec![]),
+        (Box::new(vec![vec![0, 0], vec![1, 1], vec![0, 0]]), vec![]),
+        (Box::new(Vec::<Vec<u64>>::new()), vec![]),
+        (
+            Box::new(boxes),
+            if nested {
+                vec![1, 1, 2, 2, 2, 2, 2, 3, 3]
+            } else {
+                vec![4, 4, 10]
+            },
+        ),
+        (
+            Box::new(vec![ArraySubset::new_with_ranges(&[0..1, 2..4])]),
+            // The nested 1 × 1 leaves use whole decodes, bypassing the partial decoder.
+            if nested { vec![] } else { vec![2] },
+        ),
     ]
 }
 
@@ -475,23 +518,27 @@ fn sharding_indexer_batches() {
             &resources,
         )
         .unwrap();
-        for (indices, sizes) in selections(nested) {
+        for (selection, sizes) in selections(nested) {
             counts.reset();
             let sizes = if absent { vec![] } else { sizes };
-            let expected = expected(&fixture, &indices, absent);
+            let points = selection
+                .iter_indices()
+                .map(|i| i.to_vec())
+                .collect::<Vec<_>>();
+            let expected = expected(&fixture, &points, absent);
             assert_eq!(
                 decoder
-                    .partial_decode(&indices, &options, &resources)
+                    .partial_decode(selection.as_ref(), &options, &resources)
                     .unwrap(),
                 expected
             );
             counts.check(&sizes);
             for strided in [false, true].into_iter().filter(|_| !variable) {
                 counts.reset();
-                let (mut output, output_shape, subset) = output_case(indices.len(), strided);
+                let (mut output, output_shape, subset) = output_case(points.len(), strided);
                 decoder
                     .partial_decode_into(
-                        &indices,
+                        selection.as_ref(),
                         &mut ArrayBytesTarget::Fixed(fixed_view(
                             &mut output,
                             &output_shape,
@@ -561,13 +608,17 @@ async fn async_sharding_indexer_batches() {
         )
         .await
         .unwrap();
-        for (indices, sizes) in selections(nested) {
+        for (selection, sizes) in selections(nested) {
             counts.reset();
             let sizes = if absent { vec![] } else { sizes };
-            let expected = expected(&fixture, &indices, absent);
+            let points = selection
+                .iter_indices()
+                .map(|i| i.to_vec())
+                .collect::<Vec<_>>();
+            let expected = expected(&fixture, &points, absent);
             assert_eq!(
                 decoder
-                    .partial_decode(&indices, &options, &resources)
+                    .partial_decode(selection.as_ref(), &options, &resources)
                     .await
                     .unwrap(),
                 expected
@@ -581,10 +632,10 @@ async fn async_sharding_indexer_batches() {
             }
             for strided in [false, true].into_iter().filter(|_| !variable) {
                 counts.reset();
-                let (mut output, output_shape, subset) = output_case(indices.len(), strided);
+                let (mut output, output_shape, subset) = output_case(points.len(), strided);
                 decoder
                     .partial_decode_into(
-                        &indices,
+                        selection.as_ref(),
                         &mut ArrayBytesTarget::Fixed(fixed_view(
                             &mut output,
                             &output_shape,

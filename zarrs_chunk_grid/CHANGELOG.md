@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add `Indexer::as_array_subsets` to expose an ordered list of rectangular selections
 - Add `ChunkGridCreateError` for chunk grid creation and configuration failures
 - Add `IncompatibleDimensionError`
 - Add `unravel_index`, which returns `None` for a shape with a zero-sized dimension

@@ -94,6 +94,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
+use zarrs_chunk_grid::iterators::ContiguousLinearisedIndices;
 use zarrs_chunk_grid::{ChunkGridTraits, IndexerIterator};
 use zarrs_codec::ArrayBytesMask;
 
@@ -101,8 +102,8 @@ use crate::array::array_bytes_internal::split_optional;
 use crate::array::chunk_grid::RegularBoundedChunkGrid;
 use crate::array::concurrency::{split_compute_resources, split_resources};
 use crate::array::{
-    ArrayIndices, ChunkGrid, ChunkShape, CodecChain, CodecChainBound, DataType, FillValue, Indexer,
-    IndexerError, ravel_indices,
+    ArrayIndices, ArraySubset, ChunkGrid, ChunkShape, CodecChain, CodecChainBound, DataType,
+    FillValue, Indexer, IndexerError, ravel_indices,
 };
 pub use sharding_codec::{ShardingCodec, ShardingCodecBound};
 pub use sharding_codec_builder::ShardingCodecBuilder;
@@ -510,6 +511,127 @@ impl Indexer for SubchunkIndices {
                 .map(|index| (index, 1)),
         ))
     }
+}
+
+/// The selection passed to one inner decoder. Keep rectangles intact across
+/// nested sharding levels. Point indexers retain their existing representation.
+enum SubchunkRead {
+    Points(SubchunkIndices),
+    Subsets {
+        shape: ChunkShape,
+        subsets: Vec<ArraySubset>,
+        destinations: Vec<(usize, ContiguousLinearisedIndices)>,
+    },
+}
+
+impl SubchunkRead {
+    fn shape(&self) -> &[NonZeroU64] {
+        match self {
+            Self::Points(points) => &points.subchunk_shape,
+            Self::Subsets { shape, .. } => shape,
+        }
+    }
+
+    fn indexer(&self) -> &dyn Indexer {
+        match self {
+            Self::Points(points) => points,
+            Self::Subsets { subsets, .. } => match subsets.as_slice() {
+                [only] => only,
+                _ => subsets,
+            },
+        }
+    }
+
+    // Only the existing scatter/merge helpers need element positions.
+    fn into_positions(self) -> Vec<usize> {
+        match self {
+            Self::Points(points) => points.positions,
+            Self::Subsets {
+                subsets,
+                destinations,
+                ..
+            } => {
+                let mut positions =
+                    Vec::with_capacity(subsets.iter().map(ArraySubset::num_elements_usize).sum());
+                for (offset, runs) in destinations {
+                    for (start, len) in runs {
+                        // The total output length was checked when grouping the subsets.
+                        let start = offset + usize::try_from(start).unwrap();
+                        positions.extend(start..start + usize::try_from(len).unwrap());
+                    }
+                }
+                positions
+            }
+        }
+    }
+}
+
+/// Preserve list order and repetitions. Each intersection is relative to
+/// the inner chunk for reads and to the caller's subset for output.
+fn group_reads_by_subchunk(
+    grid: &RegularBoundedChunkGrid,
+    subchunk_shape: &[NonZeroU64],
+    indexer: &dyn Indexer,
+) -> Result<Vec<(u64, SubchunkRead)>, CodecError> {
+    // A list of individual points has no geometry to compress.
+    let Some(subsets) = indexer
+        .as_array_subsets()
+        .filter(|subsets| subsets.iter().any(|subset| subset.num_elements() > 1))
+    else {
+        return Ok(group_indices_by_subchunk(grid, subchunk_shape, indexer)?
+            .into_iter()
+            .map(|(i, points)| (i, SubchunkRead::Points(points)))
+            .collect());
+    };
+    let invalid = || CodecError::Other("invalid subset in shard indexer".to_string());
+    let mut groups = BTreeMap::new();
+    let mut offset = 0usize;
+    for subset in subsets {
+        subset.validate(grid.array_shape())?;
+        let count = usize::try_from(subset.num_elements()).map_err(|_| invalid())?;
+        if count == 0 {
+            continue;
+        }
+        let end = offset.checked_add(count).ok_or_else(invalid)?;
+        let chunks = grid.chunks_in_array_subset(subset)?.ok_or_else(invalid)?;
+        for indices in &chunks.indices() {
+            let key = ravel_indices(&indices, grid.grid_shape()).ok_or_else(invalid)?;
+            let chunk = grid.subset(&indices)?.ok_or_else(invalid)?;
+            let overlap = subset.overlap(&chunk)?;
+            let group = match groups.entry(key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert((
+                    chunk.chunk_shape().ok_or_else(invalid)?,
+                    Vec::new(),
+                    Vec::new(),
+                )),
+            };
+            let (_, local, destinations) = group;
+            local.push(overlap.relative_to(chunk.start())?);
+            let output = overlap.relative_to(&subset.start())?;
+            destinations.push((
+                offset,
+                output.contiguous_linearised_indices(&subset.shape())?,
+            ));
+        }
+        offset = end;
+    }
+    if offset as u64 != indexer.len() {
+        return Err(InvalidNumberOfElementsError::new(offset as u64, indexer.len()).into());
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(key, (shape, subsets, destinations))| {
+            (
+                key,
+                SubchunkRead::Subsets {
+                    shape,
+                    subsets,
+                    destinations,
+                },
+            )
+        })
+        .collect())
 }
 
 /// Group a validated shard indexer by subchunk, retaining duplicate coordinates.

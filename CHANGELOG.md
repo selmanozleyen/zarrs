@@ -184,6 +184,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix `Hierarchy::tree` indentation of node names containing `\` on Windows
 
 ### Codecs
+- Keep rectangular selections intact when grouping sharded reads by inner chunk
 - **Breaking change.** Codec configuration methods return `Result<Option<Configuration>, CodecCreateError>` so nested codecs can propagate metadata errors. Replace `CodecChain::create_metadatas` with `try_metadata`.
 - Scatter fixed-length optional values and their validity masks directly into the output when partially decoding sharded chunks with a generic indexer
 - **Breaking**: `ArrayToBytesCodecTraits::decode_into` and `{Sync,Async}ArrayPartialDecoderTraits::partial_decode_into` move to the blanket-implemented `ArrayToBytesCodecDecodeIntoExt` and `{Sync,Async}ArrayPartialDecoderDecodeIntoExt` traits, which cannot be overridden and must be in scope to call them; `zarrs::array` re-exports them and `ArrayToArrayCodecDecodeIntoExt`

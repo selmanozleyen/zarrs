@@ -604,7 +604,7 @@ async fn partial_decode_indexer<T: AsyncBytesPartialDecoderTraits + ?Sized + 'st
     let Some(shard_index) = shard_index else {
         return super::partial_decode_empty_shard(data_type, fill_value, indexer);
     };
-    let groups = super::group_indices_by_subchunk(subchunk_grid, subchunk_shape, indexer)?;
+    let groups = super::group_reads_by_subchunk(subchunk_grid, subchunk_shape, indexer)?;
     let (subchunk_concurrent_limit, resources) =
         super::get_concurrent_target_and_partial_resources(
             inner_codecs,
@@ -624,7 +624,7 @@ async fn partial_decode_indexer<T: AsyncBytesPartialDecoderTraits + ?Sized + 'st
                 {
                     let decoder = get_subchunk_partial_decoder(
                         input_handle,
-                        &group.subchunk_shape,
+                        group.shape(),
                         inner_codecs,
                         options,
                         resources,
@@ -633,13 +633,13 @@ async fn partial_decode_indexer<T: AsyncBytesPartialDecoderTraits + ?Sized + 'st
                     )
                     .await?;
                     decoder
-                        .partial_decode(&group, options, resources)
+                        .partial_decode(group.indexer(), options, resources)
                         .await?
                         .into_owned()
                 } else {
-                    ArrayBytes::new_fill_value(data_type, group.len(), fill_value)?
+                    ArrayBytes::new_fill_value(data_type, group.indexer().len(), fill_value)?
                 };
-                Ok::<_, CodecError>((bytes, group.positions))
+                Ok::<_, CodecError>((bytes, group.into_positions()))
             })
             .buffer_unordered(subchunk_concurrent_limit);
 
@@ -675,7 +675,7 @@ async fn partial_decode_fixed_indexer_into<T: AsyncBytesPartialDecoderTraits + ?
     let Some(shard_index) = shard_index else {
         return copy_fill_value_into(data_type, fill_value, output_target);
     };
-    let groups = super::group_indices_by_subchunk(subchunk_grid, subchunk_shape, indexer)?;
+    let groups = super::group_reads_by_subchunk(subchunk_grid, subchunk_shape, indexer)?;
     let (subchunk_concurrent_limit, resources) =
         super::get_concurrent_target_and_partial_resources(
             inner_codecs,
@@ -706,11 +706,9 @@ async fn partial_decode_fixed_indexer_into<T: AsyncBytesPartialDecoderTraits + ?
     if groups.len() == 1 {
         // Positions within a group are ascending and cover every element, so decode in place
         let (subchunk_index, group) = groups.into_iter().next().expect("one group");
-        return if let Some(decoder) =
-            subchunk_decoder(subchunk_index, &group.subchunk_shape).await?
-        {
+        return if let Some(decoder) = subchunk_decoder(subchunk_index, group.shape()).await? {
             decoder
-                .partial_decode_into(&group, output_target, options, resources)
+                .partial_decode_into(group.indexer(), output_target, options, resources)
                 .await
         } else {
             copy_fill_value_into(data_type, fill_value, output_target)
@@ -719,19 +717,18 @@ async fn partial_decode_fixed_indexer_into<T: AsyncBytesPartialDecoderTraits + ?
 
     futures::stream::iter(groups)
         .map(|(subchunk_index, group)| async move {
-            let bytes = if let Some(decoder) =
-                subchunk_decoder(subchunk_index, &group.subchunk_shape).await?
-            {
-                Some(
-                    decoder
-                        .partial_decode(&group, options, resources)
-                        .await?
-                        .into_owned(),
-                )
-            } else {
-                None
-            };
-            Ok::<_, CodecError>((group.positions, bytes))
+            let bytes =
+                if let Some(decoder) = subchunk_decoder(subchunk_index, group.shape()).await? {
+                    Some(
+                        decoder
+                            .partial_decode(group.indexer(), options, resources)
+                            .await?
+                            .into_owned(),
+                    )
+                } else {
+                    None
+                };
+            Ok::<_, CodecError>((group.into_positions(), bytes))
         })
         .buffer_unordered(subchunk_concurrent_limit)
         .try_for_each(|(positions, bytes)| {
