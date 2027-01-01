@@ -297,9 +297,8 @@ mod concurrent_limit {
     ///
     /// This is a thin wrapper over [`rayon_iter_concurrent_limit::ConcurrentLimit`] which also
     /// performs the [`IntoParallelIterator`] conversion. A serial equivalent is used on WASM.
-    pub(crate) trait IntoConcurrentLimitIterator: IntoParallelIterator
-    where
-        Self::Iter: IndexedParallelIterator,
+    pub(crate) trait IntoConcurrentLimitIterator:
+        IntoParallelIterator<Iter: IndexedParallelIterator>
     {
         /// Limit the concurrency of every subsequent method in the iterator chain.
         fn concurrent_limit(self, concurrent_limit: usize) -> ConcurrencyLimited<Self::Iter>

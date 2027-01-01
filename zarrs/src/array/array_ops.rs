@@ -102,6 +102,10 @@ use zarrs_storage::{
 };
 use zarrs_storage::{Bytes, MaybeSend, MaybeSync, StorageError, StoreKey};
 
+mod chunk_reads;
+#[cfg(feature = "async")]
+pub use chunk_reads::async_retrieve_chunk_selections_into;
+pub use chunk_reads::{ChunkRead, retrieve_chunk_selections_into};
 mod array_mut_ops;
 mod array_mut_ops_array;
 #[allow(clippy::module_inception)]
@@ -418,10 +422,10 @@ fn until_failure<T>(
 /// A failure is noticed when its result is collected in order, so fewer than `concurrent_limit` calls for later chunks can still run.
 /// Noticing it sooner would need a wrapper around the future of every chunk, only to save reads after a failure.
 #[cfg(feature = "async")]
-async fn map_until_failure<T, Fut>(
-    mut chunks: impl Iterator<Item = ArrayIndices>,
+async fn map_until_failure<Item, T, Fut>(
+    mut chunks: impl Iterator<Item = Item>,
     concurrent_limit: usize,
-    f: impl Fn(ArrayIndices) -> Fut,
+    f: impl Fn(Item) -> Fut,
 ) -> Result<Vec<T>, ArrayError>
 where
     Fut: Future<Output = Result<T, ArrayError>>,
@@ -489,10 +493,10 @@ async fn async_concurrent_try_for_each<
 
 /// The asynchronous implementation of [`async_concurrent_try_for_each`] over an iterator of chunk indices.
 #[cfg(feature = "async")]
-async fn for_each_until_failure<Fut>(
-    mut chunks: impl Iterator<Item = ArrayIndices>,
+async fn for_each_until_failure<Item, Fut>(
+    mut chunks: impl Iterator<Item = Item>,
     concurrent_limit: usize,
-    f: impl Fn(ArrayIndices) -> Fut,
+    f: impl Fn(Item) -> Fut,
 ) -> Result<(), ArrayError>
 where
     Fut: Future<Output = Result<(), ArrayError>>,

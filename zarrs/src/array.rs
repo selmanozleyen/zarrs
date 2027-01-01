@@ -112,10 +112,14 @@ pub use self::array_errors::{
 };
 pub use self::array_metadata_options::ArrayMetadataOptions;
 pub use self::array_ops::{
-    ArrayMutOps, ArrayOps, SyncArrayReadOps, SyncArrayUpdateOps, SyncArrayWriteOps,
+    ArrayMutOps, ArrayOps, ChunkRead, SyncArrayReadOps, SyncArrayUpdateOps, SyncArrayWriteOps,
+    retrieve_chunk_selections_into,
 };
 #[cfg(feature = "async")]
-pub use self::array_ops::{AsyncArrayReadOps, AsyncArrayUpdateOps, AsyncArrayWriteOps};
+pub use self::array_ops::{
+    AsyncArrayReadOps, AsyncArrayUpdateOps, AsyncArrayWriteOps,
+    async_retrieve_chunk_selections_into,
+};
 use self::chunk_grid::RegularChunkGrid;
 pub use self::codec::{CodecChain, CodecChainBound};
 pub use self::element::{Element, ElementError, ElementOwned};
