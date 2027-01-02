@@ -198,6 +198,21 @@ async fn sharding_optional_codec<T: ElementOwned + Clone + PartialEq + Debug>(
     let decoded = partial_decoder.partial_decode(&indexer, &options, &Resources::default())?;
     assert_eq!(T::from_array_bytes(&data_type, decoded)?, expected);
 
+    // Repeated and missing elements must preserve their validity bits.
+    let boxes = [
+        ArraySubset::new_with_ranges(&[2..3, 2..4]),
+        ArraySubset::new_with_ranges(&[0..1, 0..2]),
+        ArraySubset::new_with_ranges(&[2..3, 2..4]),
+    ];
+    let decoded = partial_decoder.partial_decode(&boxes, &options, &Resources::default())?;
+    assert_eq!(
+        T::from_array_bytes(&data_type, decoded)?,
+        select(
+            shard_elements,
+            &[[2, 2], [2, 3], [0, 0], [0, 1], [2, 2], [2, 3]]
+        )
+    );
+
     // Partial decode with an array subset spanning multiple (partial) subchunks
     let subset = ArraySubset::new_with_ranges(&[1..4, 1..5]);
     let expected_subset = select(
