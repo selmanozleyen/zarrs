@@ -711,11 +711,6 @@ fn merge_validated_indexer_subchunks(
     num_elements: usize,
     data_type: &DataType,
 ) -> Result<ArrayBytes<'static>, CodecError> {
-    if groups.len() == 1 {
-        // Positions within a group are ascending and cover every element, so already in order
-        let (bytes, _) = groups.into_iter().next().expect("one group");
-        return Ok(bytes);
-    }
     if let Some(inner_data_type) = data_type.optional_inner() {
         // Merge the inner data and validity mask independently
         let (data_groups, mask_groups) = split_optional(groups)?;

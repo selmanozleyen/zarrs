@@ -1022,25 +1022,22 @@ mod tests {
             ArraySubset::new_with_ranges(&[0..2, 1..3]),
             ArraySubset::new_with_ranges(&[0..1, 1..2]),
         ];
-        assert_eq!(array_subsets_len(&subset), Some(1));
-        assert_eq!(array_subsets_len(&&subset), Some(1));
-        assert_eq!(array_subsets_len(&[0..2, 1..3]), Some(1));
-        assert_eq!(array_subsets_len(&vec![0..2, 1..3]), Some(1));
-        assert_eq!(array_subsets_len(&subsets), Some(4));
-        assert_eq!(array_subsets_len(&&subsets), Some(4));
-        assert_eq!(array_subsets_len(&subsets.as_slice()), Some(4));
-        assert_eq!(
-            array_subsets_len(&subsets.iter().collect::<Vec<_>>()),
-            Some(4)
-        );
-        assert_eq!(
-            array_subsets_len(&[subset.clone(), subset.clone()]),
-            Some(2)
-        );
-        assert_eq!(
-            array_subsets_len(&vec![subsets.clone(), vec![], vec![subset.clone()]]),
-            Some(5)
-        );
+        let single: [&dyn Indexer; 4] = [&subset, &&subset, &[0..2, 1..3], &vec![0..2, 1..3]];
+        for indexer in single {
+            assert_eq!(array_subsets_len(indexer), Some(1));
+        }
+        let lists: [&dyn Indexer; 4] = [
+            &subsets,
+            &&subsets,
+            &subsets.as_slice(),
+            &subsets.iter().collect::<Vec<_>>(),
+        ];
+        for indexer in lists {
+            assert_eq!(array_subsets_len(indexer), Some(4));
+        }
+        assert_eq!(array_subsets_len(&[&subset, &subset]), Some(2));
+        let nested = vec![subsets, vec![], vec![subset]];
+        assert_eq!(array_subsets_len(&nested), Some(5));
         assert_eq!(array_subsets_len(&Vec::<ArraySubset>::new()), Some(0));
 
         // Lists of element indices are not lists of array subsets

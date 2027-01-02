@@ -592,28 +592,39 @@ fn partial_decode_indexer<T: SyncBytesPartialDecoderTraits + ?Sized + 'static>(
             groups.len(),
             resources,
         )?;
+    let decode = |subchunk_index: u64, group: &super::SubchunkRead| {
+        let shard_index_idx = usize::try_from(subchunk_index).unwrap();
+        if let Some((offset, size)) = super::subchunk_offset_size(shard_index, shard_index_idx) {
+            let decoder = get_subchunk_partial_decoder(
+                input_handle,
+                group.shape(),
+                inner_codecs,
+                options,
+                &resources,
+                offset,
+                size,
+            )?;
+            Ok(decoder
+                .partial_decode(group.indexer(), options, &resources)?
+                .into_owned())
+        } else {
+            Ok::<_, CodecError>(ArrayBytes::new_fill_value(
+                data_type,
+                group.indexer().len(),
+                fill_value,
+            )?)
+        }
+    };
+    if let [(index, group)] = groups.as_slice() {
+        // A single group already has the requested order.
+        let bytes = decode(*index, group)?;
+        bytes.validate(indexer.len(), data_type)?;
+        return Ok(bytes);
+    }
     let decoded = groups
         .concurrent_limit(subchunk_concurrent_limit)
         .map(|(subchunk_index, group)| {
-            let shard_index_idx = usize::try_from(subchunk_index).unwrap();
-            let bytes = if let Some((offset, size)) =
-                super::subchunk_offset_size(shard_index, shard_index_idx)
-            {
-                let decoder = get_subchunk_partial_decoder(
-                    input_handle,
-                    group.shape(),
-                    inner_codecs,
-                    options,
-                    &resources,
-                    offset,
-                    size,
-                )?;
-                decoder
-                    .partial_decode(group.indexer(), options, &resources)?
-                    .into_owned()
-            } else {
-                ArrayBytes::new_fill_value(data_type, group.indexer().len(), fill_value)?
-            };
+            let bytes = decode(subchunk_index, &group)?;
             Ok::<_, CodecError>((bytes, group.into_positions()))
         })
         .collect::<Result<Vec<_>, _>>()?;

@@ -614,31 +614,43 @@ async fn partial_decode_indexer<T: AsyncBytesPartialDecoderTraits + ?Sized + 'st
         )?;
     let options = &options;
     let resources = &resources;
+    let decode = async |subchunk_index: u64, group: &super::SubchunkRead| {
+        let shard_index_idx = usize::try_from(subchunk_index).unwrap();
+        if let Some((offset, size)) = super::subchunk_offset_size(shard_index, shard_index_idx) {
+            let decoder = get_subchunk_partial_decoder(
+                input_handle,
+                group.shape(),
+                inner_codecs,
+                options,
+                resources,
+                offset,
+                size,
+            )
+            .await?;
+            Ok(decoder
+                .partial_decode(group.indexer(), options, resources)
+                .await?
+                .into_owned())
+        } else {
+            Ok::<_, CodecError>(ArrayBytes::new_fill_value(
+                data_type,
+                group.indexer().len(),
+                fill_value,
+            )?)
+        }
+    };
+    if let [(index, group)] = groups.as_slice() {
+        // A single group already has the requested order.
+        let bytes = decode(*index, group).await?;
+        bytes.validate(indexer.len(), data_type)?;
+        return Ok(bytes);
+    }
+    let decode = &decode;
     let decoded = {
         let mut values = Vec::with_capacity(groups.len());
         let mut results = futures::stream::iter(groups)
             .map(|(subchunk_index, group)| async move {
-                let shard_index_idx = usize::try_from(subchunk_index).unwrap();
-                let bytes = if let Some((offset, size)) =
-                    super::subchunk_offset_size(shard_index, shard_index_idx)
-                {
-                    let decoder = get_subchunk_partial_decoder(
-                        input_handle,
-                        group.shape(),
-                        inner_codecs,
-                        options,
-                        resources,
-                        offset,
-                        size,
-                    )
-                    .await?;
-                    decoder
-                        .partial_decode(group.indexer(), options, resources)
-                        .await?
-                        .into_owned()
-                } else {
-                    ArrayBytes::new_fill_value(data_type, group.indexer().len(), fill_value)?
-                };
+                let bytes = decode(subchunk_index, &group).await?;
                 Ok::<_, CodecError>((bytes, group.into_positions()))
             })
             .buffer_unordered(subchunk_concurrent_limit);
